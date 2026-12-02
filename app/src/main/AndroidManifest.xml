@@ -15,6 +15,14 @@
     <!-- Android 16/17 的局域网访问管控 -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!--
+      遥控会话保活：前台服务 + VIA Wi-Fi 高性能锁。
+      没有这两条，切到别的应用几秒就可能被系统回收、Wi-Fi 进省电，回来就得重连相机。
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Android 13+ 前台服务通知需要它；不给也能跑，只是通知不显示 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
       读取当前 Wi-Fi 的 SSID（判断用户连的是不是相机热点）。
       neverForLocation：明确声明不用它推断位置，因此不需要定位权限。
     -->
@@ -47,6 +55,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".service.SessionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 
 </manifest>

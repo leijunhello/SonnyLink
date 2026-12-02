@@ -109,4 +109,31 @@ class CameraEventTest {
         assertTrue(CameraEvent.parse(realEvent).hasExposureInfo)
         assertFalse(CameraEvent.parse("{}").hasExposureInfo)
     }
+
+    /**
+     * 候选值列表的解析。
+     *
+     * 这段断言锁住两件事：
+     *  1. 有候选值时能按顺序取出来（参数盘靠它决定"下一个值是什么"）
+     *  2. 空候选 `[]` 必须解析成空列表而不是 null 或异常 ——
+     *     a6300 实测 focusModeCandidates 就是空的，但 currentFocusMode 有值。
+     *     把"空候选"误判成"读不到"，界面就会把本来能显示的参数藏起来。
+     */
+    @Test
+    fun parsesCandidateLists() {
+        val e = CameraEvent.parse(realEvent)
+        assertEquals(listOf("3.5", "4.0", "5.0"), e.fNumberCandidates)
+        assertEquals(listOf("1/60", "1/80"), e.shutterSpeedCandidates)
+        assertTrue(e.focusModeCandidates.isEmpty())
+        assertTrue(e.isoSpeedRateCandidates.isEmpty())
+    }
+
+    @Test
+    fun candidateListsDefaultToEmptyWhenAbsent() {
+        val e = CameraEvent.parse("{\"type\":\"fNumber\",\"currentFNumber\":\"2.8\"}")
+        assertEquals("2.8", e.fNumber)
+        assertTrue(e.fNumberCandidates.isEmpty())
+        assertTrue(e.shutterSpeedCandidates.isEmpty())
+        assertTrue(e.focusModeCandidates.isEmpty())
+    }
 }

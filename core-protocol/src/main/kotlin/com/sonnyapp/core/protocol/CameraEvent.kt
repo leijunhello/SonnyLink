@@ -27,6 +27,17 @@ data class CameraEvent(
     val selfTimerCandidates: List<Int> = emptyList(),
     val liveviewStatus: Boolean = false,
     val programShift: Boolean = false,
+    /**
+     * 可选值列表。
+     *
+     * 这不是"能不能读"的标志 —— a6300 实测 isoSpeedRateCandidates 为空但
+     * currentIsoSpeedRate 有值。空列表只能说明"相机没告诉我们可选范围"，
+     * 此时参数盘应当退化成"只显示不可调"。
+     */
+    val focusModeCandidates: List<String> = emptyList(),
+    val isoSpeedRateCandidates: List<String> = emptyList(),
+    val shutterSpeedCandidates: List<String> = emptyList(),
+    val fNumberCandidates: List<String> = emptyList(),
 ) {
     val hasExposureInfo: Boolean get() = fNumber.isNotEmpty() || isoSpeedRate.isNotEmpty()
 
@@ -86,6 +97,22 @@ data class CameraEvent(
             return body.split(',').mapNotNull { it.trim().toIntOrNull() }
         }
 
+        /** 字符串数组，如 "focusModeCandidates":["AF-S","AF-C","MF"] */
+        private fun strArray(b: String?, key: String): List<String> {
+            if (b == null) return emptyList()
+            val marker = DQ + key + DQ + ":["
+            val i = b.indexOf(marker)
+            if (i < 0) return emptyList()
+            val j = b.indexOf(']', i)
+            if (j < 0) return emptyList()
+            val body = b.substring(i + marker.length, j)
+            if (body.isBlank()) return emptyList()
+            return body.split(',').mapNotNull {
+                val t = it.trim().trim('"')
+                if (t.isEmpty()) null else t
+            }
+        }
+
         fun parse(raw: String): CameraEvent {
             val fNum = block(raw, "fNumber")
             val iso = block(raw, "isoSpeedRate")
@@ -117,6 +144,10 @@ data class CameraEvent(
                 selfTimerCandidates = intArray(selfT, "selfTimerCandidates"),
                 liveviewStatus = bool(lv, "liveviewStatus"),
                 programShift = bool(prog, "isShifted"),
+                focusModeCandidates = strArray(focus, "focusModeCandidates"),
+                isoSpeedRateCandidates = strArray(iso, "isoSpeedRateCandidates"),
+                shutterSpeedCandidates = strArray(shutter, "shutterSpeedCandidates"),
+                fNumberCandidates = strArray(fNum, "fNumberCandidates"),
             )
         }
     }

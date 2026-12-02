@@ -142,10 +142,16 @@ class LiveviewEngine(
     // ------------------------------------------------------------ 监看辅助
 
     /**
-     * 是否统计直方图。**关掉时一帧像素都不碰** ——
+     * 是否统计亮度直方图。**关掉时一帧像素都不碰** ——
      * 取景线程本来就只有 17fps 的余量，没必要为用户看不见的数字付费。
      */
     @Volatile var assistHistogram: Boolean = false
+
+    /** 是否统计 RGB 三通道直方图 */
+    @Volatile var assistRgbHistogram: Boolean = false
+
+    /** 示波器模式。OFF 时不算波形。 */
+    @Volatile var assistMeter: MeterMode = MeterMode.OFF
 
     /** 最近一次的亮度直方图（256 档）。每次更新都是新数组，UI 直接拿去画。 */
     @Volatile var histogram: IntArray = EMPTY_BINS
@@ -154,8 +160,41 @@ class LiveviewEngine(
     @Volatile var histogramPeak: Int = 0
         private set
 
+    /** RGB 直方图：R 在 0..255，G 在 256..511，B 在 512..767 */
+    @Volatile var rgbHistogram: IntArray = EMPTY_BINS
+        private set
+
+    @Volatile var rgbPeak: Int = 0
+        private set
+
+    /**
+     * 波形密度图。长度 3 × WAVE_N：
+     *   通道 0 = 亮度（WAVEFORM 模式只填这一段）
+     *   通道 1/2/3 = R/G/B（PARADE 模式各填一段）
+     */
+    @Volatile var waveform: IntArray = EMPTY_WAVE
+        private set
+
+    /** 三个通道各自的峰值，用于纵向归一化 */
+    @Volatile var wavePeaks: IntArray = EMPTY_PEAKS
+        private set
+
     private var histTick = 0
     private val binsScratch = IntArray(256)
+    private val rgbR = IntArray(256)
+    private val rgbG = IntArray(256)
+    private val rgbB = IntArray(256)
+
+    /**
+     * 波形双缓冲。
+     *
+     * 为什么必须双缓冲：UI 线程读波形数组的同时，取景线程会往同一块内存里写。
+     * 单缓冲下用户看到的是"清空后又画了一半"的中间态，表现为波形闪烁。
+     * 双缓冲保证 UI 手里的引用永远是一份**已经写完**的完整快照，
+     * 下一次更新写另一块 —— 零分配、零撕裂。
+     */
+    private val waveBufs = arrayOf(IntArray(3 * WAVE_N), IntArray(3 * WAVE_N))
+    private var waveIdx = 0
 
     /**
      * 截图请求：下一帧到达时把该帧的 **JPEG 原始字节**交出去。
@@ -371,9 +410,9 @@ class LiveviewEngine(
 
                 // 直方图不必每帧都算：取景 17fps，而人眼对直方图的更新感知在 5Hz 以内。
                 // 每 3 帧算一次，CPU 占用不到 1%。
-                if (assistHistogram) {
+                if (assistHistogram || assistRgbHistogram || assistMeter != MeterMode.OFF) {
                     histTick++
-                    if (histTick % HIST_EVERY == 0) updateHistogram(bmp)
+                    if (histTick % HIST_EVERY == 0) runAnalysis(bmp, assistMeter)
                 }
 
                 // 截图：把这一帧的 JPEG 字节整块拷出去，随后立即撤销订阅，
@@ -454,11 +493,70 @@ class LiveviewEngine(
         }
     }
 
-    /** 统计一帧的直方图。只在取景线程调用。 */
-    private fun updateHistogram(bmp: Bitmap) {
-        FrameAnalyzer.lumaHistogram(bmp, binsScratch)
-        histogram = binsScratch.copyOf()
-        histogramPeak = FrameAnalyzer.peak(binsScratch)
+    /**
+     * 统计一帧。只在取景线程调用。
+     *
+     * 把亮度直方图、RGB 直方图、波形放在同一个入口里，是为了让"需不需要算"
+     * 的判定只有一个地方 —— 分散在三个 if 里，迟早出现某一项忘了加条件，
+     * 于是用户明明关掉了示波器，CPU 还在每帧扫全图。
+     */
+    private fun runAnalysis(bmp: Bitmap, meter: MeterMode) {
+        if (assistHistogram) {
+            FrameAnalyzer.lumaHistogram(bmp, binsScratch)
+            histogram = binsScratch.copyOf()
+            histogramPeak = FrameAnalyzer.peak(binsScratch)
+        }
+
+        if (assistRgbHistogram) {
+            FrameAnalyzer.rgbHistogram(bmp, rgbR, rgbG, rgbB)
+            val out = IntArray(768)
+            System.arraycopy(rgbR, 0, out, 0, 256)
+            System.arraycopy(rgbG, 0, out, 256, 256)
+            System.arraycopy(rgbB, 0, out, 512, 256)
+            rgbHistogram = out
+            var m = 0
+            for (v in out) if (v > m) m = v
+            rgbPeak = m
+        }
+
+        if (meter == MeterMode.OFF) return
+
+        // 切到另一块缓冲写，写完再换引用 —— UI 永远读到完整的一帧
+        waveIdx = 1 - waveIdx
+        val buf = waveBufs[waveIdx]
+        val peaks = IntArray(3)
+        when (meter) {
+            MeterMode.WAVEFORM -> {
+                FrameAnalyzer.waveform(bmp, buf, 0, -1)
+                // 只统计第 0 段：另外两段里是上一次 PARADE 留下的旧数据，
+                // 拿整块数组求峰值会把归一化算小，波形看起来一直是压平的。
+                var m = 0
+                for (i in 0 until WAVE_N) {
+                    val v = buf[i]
+                    if (v > m) m = v
+                }
+                peaks[0] = m
+            }
+
+            MeterMode.PARADE -> {
+                FrameAnalyzer.waveform(bmp, buf, 0, 0)
+                FrameAnalyzer.waveform(bmp, buf, WAVE_N, 1)
+                FrameAnalyzer.waveform(bmp, buf, WAVE_N * 2, 2)
+                for (c in 0 until 3) {
+                    var m = 0
+                    val base = c * WAVE_N
+                    for (i in 0 until WAVE_N) {
+                        val v = buf[base + i]
+                        if (v > m) m = v
+                    }
+                    peaks[c] = m
+                }
+            }
+
+            MeterMode.OFF -> Unit
+        }
+        wavePeaks = peaks
+        waveform = buf
     }
 
     /** 对同一段缓存字节依次试解析全部形态，返回第一个能出帧的。 */    private fun resolveFraming(prefix: ByteArray, order: List<LiveviewFraming>): LiveviewFraming? {
@@ -611,6 +709,11 @@ class LiveviewEngine(
         /** 每几帧统计一次直方图 */
         private const val HIST_EVERY = 3
 
+        /** 一段波形的 int 数量 */
+        private const val WAVE_N = FrameAnalyzer.WAVE_COLS * FrameAnalyzer.WAVE_ROWS
+
         private val EMPTY_BINS = IntArray(0)
+        private val EMPTY_WAVE = IntArray(0)
+        private val EMPTY_PEAKS = IntArray(0)
     }
 }

@@ -77,6 +77,8 @@ fun BackupScreen(onBack: () -> Unit) {
     var pass by remember { mutableStateOf(initial.pass) }
     var dir by remember { mutableStateOf(initial.dir) }
     var auto by remember { mutableStateOf(initial.auto) }
+    var onlyJpg by remember { mutableStateOf(initial.onlyJpg) }
+    var deleteAfter by remember { mutableStateOf(initial.deleteAfterUpload) }
     var probeMsg by remember { mutableStateOf("") }
     var probing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -87,7 +89,12 @@ fun BackupScreen(onBack: () -> Unit) {
     }
 
     fun persist() {
-        BackupService.saveConfig(BackupConfig(url = url, user = user, pass = pass, dir = dir, auto = auto))
+        BackupService.saveConfig(
+            BackupConfig(
+                url = url, user = user, pass = pass, dir = dir, auto = auto,
+                onlyJpg = onlyJpg, deleteAfterUpload = deleteAfter,
+            )
+        )
     }
 
     Column(
@@ -167,6 +174,32 @@ fun BackupScreen(onBack: () -> Unit) {
 
         Spacer(Modifier.height(12.dp))
 
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink1).padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("只下载 JPEG", color = TextHi, fontSize = 13.sp)
+                Text("跳过 RAW / 视频；这台相机的 DLNA 本来也只给 JPEG", color = TextLo, fontSize = 11.sp)
+            }
+            Switch(checked = onlyJpg, onCheckedChange = { onlyJpg = it; persist() })
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Ink1).padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("归档成功后删除手机副本", color = TextHi, fontSize = 13.sp)
+                Text("默认关闭。打开后照片只留在 NAS，删掉就找不回来了", color = WarnAmber, fontSize = 11.sp)
+            }
+            Switch(checked = deleteAfter, onCheckedChange = { deleteAfter = it; persist() })
+        }
+
+        Spacer(Modifier.height(12.dp))
+
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             BackupAction("测试连接", enabled = !probing) {
                 probing = true
@@ -199,8 +232,11 @@ fun BackupScreen(onBack: () -> Unit) {
 
         Spacer(Modifier.height(16.dp))
 
+        val paused = items.count { it.paused }
         Text(
-            "待归档 " + items.size + " 张" + (if (running) " · 上传中…" else ""),
+            "待归档 " + items.size + " 张" +
+                (if (paused > 0) "（其中 " + paused + " 张已暂停）" else "") +
+                (if (running) " · 上传中…" else ""),
             color = TextMid,
             fontSize = 12.sp,
         )
@@ -215,39 +251,66 @@ fun BackupScreen(onBack: () -> Unit) {
             Text("队列为空", color = TextLo, fontSize = 12.sp)
         } else {
             for (it in items) {
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        it.name,
-                        color = TextMid,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                    )
-                    Text(
-                        if (it.tries > 0) "重试 " + it.tries else "待传",
-                        color = if (it.tries > 0) WarnAmber else TextLo,
-                        fontSize = 10.sp,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "移除",
-                        color = TextLo,
-                        fontSize = 10.sp,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { BackupService.removeItem(ctx, it.id) },
-                    )
+                Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            it.name,
+                            color = TextMid,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                        )
+                        Text(
+                            when {
+                                it.paused -> "已暂停"
+                                it.tries > 0 -> "重试 " + it.tries
+                                else -> "待传"
+                            },
+                            color = if (it.tries > 0) WarnAmber else TextLo,
+                            fontSize = 10.sp,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        // 已暂停 / 失败过的才出现"重试"，否则这一列太吵
+                        if (it.tries > 0) {
+                            ItemAction("重试") {
+                                BackupService.retryItem(ctx, it.id)
+                                BackupService.uploadOne(ctx, it.id)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                        }
+                        ItemAction("传这张") { BackupService.uploadOne(ctx, it.id) }
+                        Spacer(Modifier.width(10.dp))
+                        ItemAction("移除", dim = true) { BackupService.removeItem(ctx, it.id) }
+                    }
+                    if (it.lastError.isNotEmpty()) {
+                        Text(
+                            it.lastError,
+                            color = WarnAmber,
+                            fontSize = 9.5.sp,
+                            maxLines = 2,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
             }
         }
 
         Spacer(Modifier.height(30.dp))
     }
+}
+
+@Composable
+private fun ItemAction(label: String, dim: Boolean = false, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (dim) TextLo else Accent,
+        fontSize = 10.sp,
+        modifier = Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+        ) { onClick() },
+    )
 }
 
 @Composable

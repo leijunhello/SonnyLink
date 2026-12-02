@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -39,9 +41,16 @@ import com.sonnyapp.theme.TextMid
  * 两者互斥，由启动页选择进入哪个功能。
  */
 @Composable
-fun MenuScreen(onRemote: () -> Unit, onGallery: () -> Unit, onBackup: () -> Unit) {
+fun MenuScreen(
+    onRemote: () -> Unit,
+    onGallery: () -> Unit,
+    onBackup: () -> Unit,
+    onAgreement: () -> Unit = {},
+) {
     Column(
-        Modifier.fillMaxSize().background(Ink0).safeDrawingPadding().padding(horizontal = 28.dp),
+        Modifier.fillMaxSize().background(Ink0).safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -62,7 +71,7 @@ fun MenuScreen(onRemote: () -> Unit, onGallery: () -> Unit, onBackup: () -> Unit
 
         ModeCard(
             title = "遥控监看",
-            subtitle = "实时取景 · 拍照 · 曝光补偿 · 定时自拍",
+            subtitle = "实时取景 · 对焦分离 · 峰值 · 伪彩 · 波形 · 遮幅",
             hint = "相机需切到「嵌入式智能遥控」",
             onClick = onRemote,
         )
@@ -81,12 +90,16 @@ fun MenuScreen(onRemote: () -> Unit, onGallery: () -> Unit, onBackup: () -> Unit
             onClick = onBackup,
         )
 
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(24.dp))
         Text(
             "相机的 DLNA 服务器只提供 JPEG。\nRAW 与视频这台机型无法通过 Wi-Fi 传输（官方 App 同样不行）。",
             color = TextLo,
             fontSize = 10.sp,
         )
+
+        Spacer(Modifier.height(16.dp))
+        AgreementLink(onOpen = onAgreement)
+        Spacer(Modifier.height(8.dp))
     }
 }
 

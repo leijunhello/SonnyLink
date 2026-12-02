@@ -228,6 +228,154 @@ class SonyCameraApi(
     fun actZoom(direction: String, movement: String): Boolean =
         callAndCheck("actZoom", listOf(direction, movement))
 
+    // ------------------------------------------------------ 对焦 / 快门
+
+    /**
+     * 半按快门（AF 触发）。
+     *
+     * 语义上等价于把手按到快门上的一半：相机会开始对焦并锁定，直到
+     * [cancelHalfPressShutter] 或真正拍照。**不做"假装成功"** ——
+     * a6000 是否支持必须由调用方按返回值判断，不支持就退回"直接拍"。
+     */
+    fun actHalfPressShutter(): Boolean = callAndCheck("actHalfPressShutter", emptyList())
+
+    /** 松开半按。相机没有这个能力时返回 false，无害。 */
+    fun cancelHalfPressShutter(): Boolean = callAndCheck("cancelHalfPressShutter", emptyList())
+
+    /**
+     * 对焦模式。取值来自 getEvent 的 focusModeCandidates，常见：
+     * "AF-S" / "AF-C" / "AF-A" / "DMF" / "MF" / "AF-D"
+     */
+    fun setFocusMode(mode: String): Boolean = callAndCheck("setFocusMode", listOf(mode))
+
+    /**
+     * 点按对焦（触屏对焦）。
+     *
+     * 参数写法在不同机型/固件上不统一，这里两种都试：
+     *   - 扁平  [x, y]
+     *   - 嵌套  [[x, y]]
+     * x/y 是**取景画面坐标**（原始 640x424 的像素值），不是屏幕坐标。
+     *
+     * @return 相机是否接受
+     */
+    fun setTouchAFPosition(x: Int, y: Int): Boolean {
+        if (callAndCheck("setTouchAFPosition", listOf(x, y))) return true
+        return callAndCheck("setTouchAFPosition", listOf(listOf(x, y)))
+    }
+
+    /** 手动对焦步进。部分机型（含 a6000 的多数固件）并不提供，靠返回值判断。 */
+    fun actFocusStep(direction: String, movement: String): Boolean =
+        callAndCheck("actFocusStep", listOf(direction, movement))
+
+    // ---------------------------------------------------------- 曝光三要素
+    //
+    // 这三个在 Camera Remote API beta 里**多数机型只读**：
+    // a6000/a6300 的 setIsoSpeedRate / setShutterSpeed / setFNumber
+    // 通常返回 error 1 或 12。所以调用方必须按返回值决定要不要显示控件，
+    // 绝不能因为"文档里有"就先摆出一个调不动的滑杆。
+
+    fun setIsoSpeedRate(value: String): Boolean = callAndCheck("setIsoSpeedRate", listOf(value))
+
+    fun setShutterSpeed(value: String): Boolean = callAndCheck("setShutterSpeed", listOf(value))
+
+    fun setFNumber(value: String): Boolean = callAndCheck("setFNumber", listOf(value))
+
+    /** "±0.3EV/±0.5EV…" 之类，多数字段名是 "0.3" 这样的步进字符串。 */
+    fun setExposureCompensationStep(step: String): Boolean =
+        callAndCheck("setExposureCompensationStep", listOf(step))
+
+    // -------------------------------------------------------------- 资源
+
+    /** 存储卡信息原始 JSON；不支持时返回 null。 */
+    fun getStorageInformationRaw(): String? = tryRaw("getStorageInformation")
+
+    /** 电池信息原始 JSON；a6000 多数固件不支持。 */
+    fun getBatteryInfoRaw(): String? = tryRaw("getBatteryInfo")
+
+    /** 只读查询：失败返回 null，不抛异常。 */
+    private fun tryRaw(method: String): String? = try {
+        val raw = client.call(endpoint, method, emptyList(), "1.0", 8000)
+        if (raw.contains("\"error\"")) null else raw
+    } catch (e: Exception) {
+        null
+    }
+
+    // ------------------------------------------------------------ 能力探针
+
+    /**
+     * 把"这台相机到底能干什么"一次性问清楚，输出纯文本。
+     *
+     * 为什么必须做这件事：本项目的所有功能开关都建立在
+     * "相机说支持才显示"之上，而 a6000 与 a6300 的能力集差异很大，
+     * 靠公开文档推测会做出一堆按不动的按钮。这份报告是唯一的裁决依据。
+     *
+     * 报告内容全部是**只读查询**，不改变相机任何状态：
+     *   1. getAvailableApiList —— 此刻可调用
+     *   2. getMethodTypes      —— 固件声明的全集（含参数签名）
+     *   3. getEvent 原始 JSON  —— 所有状态字段的真实拼写与有效值
+     *   4. 若干只读资源查询    —— 存储卡、电池
+     */
+    fun probeReport(): String {
+        val sb = StringBuilder()
+
+        val available = try {
+            getAvailableApiList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val signatures = try {
+            getMethodTypes()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val supported = signatures.map { it.name }.toSet()
+
+        sb.append("=== 1. 服务端 ===\n")
+        sb.append("服务名   : ").append(serverName).append('\n')
+        sb.append("版本     : ").append(serverVersion).append('\n')
+        sb.append("端点     : ").append(endpoint).append('\n')
+        sb.append("机型     : ").append(description.friendlyName).append('\n')
+        sb.append("服务类型 : ").append(description.serviceTypes).append('\n')
+
+        sb.append("\n=== 2. 此刻可调用（getAvailableApiList，").append(available.size).append(" 个）===\n")
+        sb.append(available.sorted().joinToString("\n"))
+        sb.append('\n')
+
+        sb.append("\n=== 3. 固件声明支持（getMethodTypes，").append(supported.size).append(" 个）===\n")
+        for (s in signatures.sortedBy { it.name }) {
+            sb.append(s.name).append('(').append(s.params.joinToString(", ")).append(')')
+            if (s.returns.isNotEmpty()) sb.append(" -> ").append(s.returns.joinToString(", "))
+            sb.append("   [v").append(s.version).append("]\n")
+        }
+
+        // 我关心的功能逐项对照：可用 / 支持但此刻不可用 / 完全不存在
+        sb.append("\n=== 4. 关键能力对照 ===\n")
+        for (m in PROBE_INTEREST) {
+            val state = when {
+                available.contains(m) -> "可用"
+                supported.contains(m) -> "支持·此刻不可用"
+                else -> "不支持"
+            }
+            sb.append(m.padEnd(28)).append(" : ").append(state).append('\n')
+        }
+
+        sb.append("\n=== 5. getEvent 原始 JSON ===\n")
+        sb.append(try {
+            getEvent(false)
+        } catch (e: Exception) {
+            "(读取失败: " + (e.message ?: "") + ")"
+        })
+        sb.append('\n')
+
+        sb.append("\n=== 6. 只读资源查询 ===\n")
+        sb.append("getStorageInformation : ")
+            .append(getStorageInformationRaw() ?: "(不支持或失败)").append('\n')
+        sb.append("getBatteryInfo        : ")
+            .append(getBatteryInfoRaw() ?: "(不支持或失败)").append('\n')
+
+        return sb.toString()
+    }
+
     /** 拉取并解析相机状态。 */
     fun readEvent(): CameraEvent = CameraEvent.parse(getEvent(false))
 
@@ -242,6 +390,34 @@ class SonyCameraApi(
     companion object {
         const val MIN_SERVER_VERSION = "2.0.0"
         const val REC_MODE_SETTLE_MS = 500L
+
+        /**
+         * 探针里逐项对照的方法。
+         *
+         * 选的是"决定本 App 能长成什么样"的那些 —— 其它方法列在 2/3 段里，
+         * 用户对照官方文档自己看即可，不必在这里重复。
+         */
+        private val PROBE_INTEREST = listOf(
+            "actTakePicture",
+            "actHalfPressShutter",
+            "cancelHalfPressShutter",
+            "setFocusMode",
+            "setTouchAFPosition",
+            "actFocusStep",
+            "actZoom",
+            "setExposureCompensation",
+            "setIsoSpeedRate",
+            "setShutterSpeed",
+            "setFNumber",
+            "setSelfTimer",
+            "setWhiteBalance",
+            "setShootMode",
+            "startLiveview",
+            "startLiveviewWithSize",
+            "getStorageInformation",
+            "getBatteryInfo",
+            "getApplicationInfo",
+        )
 
         /** 简单点分版本比较，用于 >= 2.0.0 闸门。 */
         fun compareVersions(a: String, b: String): Int {

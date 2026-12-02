@@ -7,16 +7,23 @@ import android.net.Network
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sonnyapp.camera.CameraRepository
+import com.sonnyapp.camera.StorageInfo
 import com.sonnyapp.capture.ScreenshotSaver
+import com.sonnyapp.diag.CrashLog
 import com.sonnyapp.diag.Diagnostics
 import com.sonnyapp.liveview.AssistState
+import com.sonnyapp.liveview.ColorMode
 import com.sonnyapp.liveview.GridMode
+import com.sonnyapp.liveview.GuideMode
 import com.sonnyapp.liveview.LiveviewEngine
 import com.sonnyapp.liveview.LiveviewRenderer
 import com.sonnyapp.liveview.LiveviewScaleMode
+import com.sonnyapp.liveview.MaskMode
+import com.sonnyapp.liveview.MeterMode
 import com.sonnyapp.liveview.PeakingColor
 import com.sonnyapp.liveview.PeakingLevel
 import com.sonnyapp.liveview.SharpenLevel
+import com.sonnyapp.service.SessionService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -43,7 +50,28 @@ data class CameraStats(
     /** 亮度直方图（256 档）；未开启辅助时为空数组 */
     val histogram: IntArray = IntArray(0),
     val histPeak: Int = 0,
+    /** RGB 直方图（R/G/B 各 256 档，连续存放） */
+    val rgbHistogram: IntArray = IntArray(0),
+    val rgbPeak: Int = 0,
+    /** 波形密度图（3 段，见 LiveviewEngine.waveform 的说明） */
+    val waveform: IntArray = IntArray(0),
+    val wavePeaks: IntArray = IntArray(0),
+    /** 相机存储卡状态；相机不报告时为 null */
+    val storage: StorageInfo? = null,
+    /** 电量百分比；a6000 多数固件不报告 */
+    val battery: Int? = null,
+    /** 本次连接中自动重连成功的次数 */
+    val reconnects: Int = 0,
 )
+
+/**
+ * 一次点对焦留下的位置标记。
+ *
+ * 存在的理由：点按对焦成功时画面不会有任何变化（相机不告诉我们它对到哪了），
+ * 不给反馈用户就只能靠"再点一次试试"。画个方框亮 1.5 秒，成本极低，
+ * 却能把"没反应"和"其实对上了"区分开。
+ */
+data class FocusMark(val x: Float, val y: Float, val at: Long)
 
 /**
  * 从 getEvent 读到的相机状态。**全部只读**（这台相机只有曝光补偿和定时自拍可写）。
@@ -74,6 +102,26 @@ data class CameraInfo(
     val canZoom: Boolean = false,
     /** 最近一次曝光写入是否被相机拒绝；仅此时显示提示。 */
     val evWriteFailed: Boolean = false,
+
+    // ---- 对焦相关：全部来自 getAvailableApiList，相机说没有就绝不显示按钮 ----
+    val canHalfPress: Boolean = false,
+    val canTouchAf: Boolean = false,
+    val canSetFocusMode: Boolean = false,
+    val canFocusStep: Boolean = false,
+
+    // ---- 曝光三要素是否可写（多数机型只读，包括 a6000/a6300） ----
+    val canSetIso: Boolean = false,
+    val canSetShutter: Boolean = false,
+    val canSetFNumber: Boolean = false,
+
+    /** 可选值范围。为空表示相机没告诉我们，此时参数盘只能显示当前值。 */
+    val focusModeCandidates: List<String> = emptyList(),
+    val isoCandidates: List<String> = emptyList(),
+    val shutterCandidates: List<String> = emptyList(),
+    val fNumberCandidates: List<String> = emptyList(),
+
+    /** 最近一次对焦/参数写入的结果，用于给用户一句实话而不是静默。 */
+    val lastAction: String = "",
 ) {
     val hasInfo: Boolean
         get() = fNumber.isNotEmpty() || iso.isNotEmpty() || focusMode.isNotEmpty() || shutter.isNotEmpty()
@@ -116,6 +164,26 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private var statusJob: Job? = null
     private var evJob: Job? = null
     private var watchdogJob: Job? = null
+    private var intervalJob: Job? = null
+
+    /** 存储卡 / 电量：变化很慢，由状态轮询顺带刷新，取景线程只读。 */
+    @Volatile
+    private var lastStorage: StorageInfo? = null
+    @Volatile
+    private var lastBattery: Int? = null
+
+    /** 本次连接中自动重连成功的次数（写进诊断报告） */
+    @Volatile
+    private var reconnectCount: Int = 0
+
+    private val _intervalRunning = MutableStateFlow(false)
+    private val _intervalCount = MutableStateFlow(0)
+    private var intervalShotCount = 0
+
+    /** 间隔秒数做成 StateFlow：胶囊上要显示"间隔 30s"，普通 var 不会触发重组。 */
+    private val _intervalSecs = MutableStateFlow(5)
+    val intervalSecsState: StateFlow<Int> = _intervalSecs.asStateFlow()
+    private val intervalSeconds: Int get() = _intervalSecs.value
 
     /** 已停止的取景流水线诊断。重试时保留，第一次的响应头与首字节才是定位依据。 */
     private val liveviewAttempts = ArrayList<String>()
@@ -178,20 +246,41 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         renderer.sharpen = _sharpen.value
         // 辅助开关也恢复上次的值：用户调好的峰值颜色不该每次进 App 重设
         applyAssist(readAssist())
+        _intervalSecs.value = prefs.getInt(KEY_INTERVAL, 5).coerceIn(2, 3600)
     }
 
     // ------------------------------------------------------------ 监看辅助
 
     private fun readAssist(): AssistState {
         return AssistState(
-            grid = runCatching { GridMode.valueOf(prefs.getString(KEY_GRID, "")!!) }
-                .getOrDefault(GridMode.OFF),
-            peaking = runCatching { PeakingLevel.valueOf(prefs.getString(KEY_PEAK, "")!!) }
-                .getOrDefault(PeakingLevel.OFF),
-            peakColor = runCatching { PeakingColor.valueOf(prefs.getString(KEY_PEAK_COLOR, "")!!) }
-                .getOrDefault(PeakingColor.RED),
+            grid = enumOr(prefs.getString(KEY_GRID, null), GridMode.OFF),
+            peaking = enumOr(prefs.getString(KEY_PEAK, null), PeakingLevel.OFF),
+            peakColor = enumOr(prefs.getString(KEY_PEAK_COLOR, null), PeakingColor.RED),
             histogram = prefs.getBoolean(KEY_HISTOGRAM, false),
+            rgbHistogram = prefs.getBoolean(KEY_RGB_HIST, false),
+            mask = enumOr(prefs.getString(KEY_MASK, null), MaskMode.OFF),
+            guide = enumOr(prefs.getString(KEY_GUIDE, null), GuideMode.OFF),
+            colorMode = enumOr(prefs.getString(KEY_COLOR_MODE, null), ColorMode.NORMAL),
+            flipH = prefs.getBoolean(KEY_FLIP_H, false),
+            flipV = prefs.getBoolean(KEY_FLIP_V, false),
+            meter = enumOr(prefs.getString(KEY_METER, null), MeterMode.OFF),
         )
+    }
+
+    /**
+     * 读一个枚举偏好。名字对不上（老版本存的、手改坏的）就回落到默认值。
+     *
+     * 用内联泛型而不是每处写一遍 runCatching：
+     * 之前那段 `prefs.getString(...)!!` 在键不存在时会抛 NPE，
+     * 而异常发生在 ViewModel 构造里 —— 表现为"点进遥控就闪退"，日志还抓不到。
+     */
+    private inline fun <reified T : Enum<T>> enumOr(name: String?, def: T): T {
+        if (name == null) return def
+        return try {
+            enumValueOf<T>(name)
+        } catch (e: Exception) {
+            def
+        }
     }
 
     /**
@@ -205,31 +294,106 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         renderer.zoom = s.zoom
         renderer.focusX = s.focusX
         renderer.focusY = s.focusY
-        engine?.assistHistogram = s.histogram
+        renderer.flipH = s.flipH
+        renderer.flipV = s.flipV
+        renderer.colorMode = s.colorMode
+        engine?.let { e ->
+            e.assistHistogram = s.histogram
+            e.assistRgbHistogram = s.rgbHistogram
+            e.assistMeter = s.meter
+        }
         renderer.requestRender()
+    }
+
+    /** 把新的辅助状态落盘。字段多，集中在这里，避免每处手写 putString 时漏掉一个。 */
+    private fun persistAssist(s: AssistState) {
+        prefs.edit()
+            .putString(KEY_GRID, s.grid.name)
+            .putString(KEY_PEAK, s.peaking.name)
+            .putString(KEY_PEAK_COLOR, s.peakColor.name)
+            .putBoolean(KEY_HISTOGRAM, s.histogram)
+            .putBoolean(KEY_RGB_HIST, s.rgbHistogram)
+            .putString(KEY_MASK, s.mask.name)
+            .putString(KEY_GUIDE, s.guide.name)
+            .putString(KEY_COLOR_MODE, s.colorMode.name)
+            .putBoolean(KEY_FLIP_H, s.flipH)
+            .putBoolean(KEY_FLIP_V, s.flipV)
+            .putString(KEY_METER, s.meter.name)
+            .apply()
     }
 
     fun cycleGrid() {
         val s = _assist.value.cycleGrid()
         applyAssist(s)
-        prefs.edit().putString(KEY_GRID, s.grid.name).apply()
+        persistAssist(s)
     }
 
     fun cyclePeaking() {
         val s = _assist.value.cyclePeaking()
         applyAssist(s)
-        prefs.edit().putString(KEY_PEAK, s.peaking.name).apply()
+        persistAssist(s)
     }
 
     fun setPeakColor(c: PeakingColor) {
-        applyAssist(_assist.value.copy(peakColor = c))
-        prefs.edit().putString(KEY_PEAK_COLOR, c.name).apply()
+        val s = _assist.value.copy(peakColor = c)
+        applyAssist(s)
+        persistAssist(s)
     }
 
     fun toggleHistogram() {
-        val s = _assist.value
-        applyAssist(s.copy(histogram = !s.histogram))
-        prefs.edit().putBoolean(KEY_HISTOGRAM, !s.histogram).apply()
+        val s = _assist.value.copy(histogram = !_assist.value.histogram)
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun toggleRgbHistogram() {
+        val s = _assist.value.copy(rgbHistogram = !_assist.value.rgbHistogram)
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun cycleMask() {
+        val s = _assist.value.cycleMask()
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun cycleGuide() {
+        val cur = _assist.value.guide
+        val vals = GuideMode.entries
+        val s = _assist.value.copy(guide = vals[(cur.ordinal + 1) % vals.size])
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun cycleColorMode() {
+        val s = _assist.value.cycleColorMode()
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun cycleMeter() {
+        val s = _assist.value.cycleMeter()
+        applyAssist(s)
+        persistAssist(s)
+        if (s.meter != MeterMode.OFF) {
+            showToast(
+                if (s.meter == MeterMode.WAVEFORM) "波形图：亮度分布，0 在底部"
+                else "RGB Parade：左红中绿右蓝"
+            )
+        }
+    }
+
+    fun toggleFlipH() {
+        val s = _assist.value.copy(flipH = !_assist.value.flipH)
+        applyAssist(s)
+        persistAssist(s)
+    }
+
+    fun toggleFlipV() {
+        val s = _assist.value.copy(flipV = !_assist.value.flipV)
+        applyAssist(s)
+        persistAssist(s)
     }
 
     fun resetZoom() {
@@ -281,7 +445,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun showToast(msg: String) {
+    /** 底部浮条提示。也供界面层直接调用（例如切换"点对焦"模式时的说明）。 */
+    fun showToast(msg: String) {
         _toast.value = msg
         viewModelScope.launch {
             delay(2600)
@@ -402,6 +567,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 RefreshRate.setLowPower(true)
                 liveviewFailure = null
                 restoreStatus()
+
+                // 会话保活：抬高进程优先级 + 挡住 Wi-Fi 省电。
+                // 不这么做的话，切出去看条微信回来就得重连相机。
+                SessionService.start(getApplication<Application>())
             } catch (ex: Exception) {
                 _log.value = repo.logText()
                 _status.value = "连接失败：" + (ex.message ?: ex.toString())
@@ -416,6 +585,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private fun startStatsTicker(e: LiveviewEngine) {
         statsJob?.cancel()
         var tick = 0
+        var lastFrames = -1L
+        var staleTicks = 0
         statsJob = viewModelScope.launch {
             while (isActive) {
                 tick++
@@ -438,6 +609,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     imgBottom = renderer.imageBottom,
                     histogram = e.histogram,
                     histPeak = e.histogramPeak,
+                    rgbHistogram = e.rgbHistogram,
+                    rgbPeak = e.rgbPeak,
+                    waveform = e.waveform,
+                    wavePeaks = e.wavePeaks,
+                    storage = lastStorage,
+                    battery = lastBattery,
+                    reconnects = reconnectCount,
                 )
                 val err = e.lastError
                 if (err != null) {
@@ -446,6 +624,20 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     // 换分帧模式后终于出帧：清除失败标记
                     liveviewFailure = null
                     restoreStatus()
+                }
+
+                // ---- 取景健康检查 ----
+                // 相机热点偶尔会"流还在但不再推帧"：连接没断、也不报错，
+                // 画面就定在最后一帧上。对这种静默停帧只能靠帧计数不涨来发现。
+                if (e.framesTotal != lastFrames) {
+                    lastFrames = e.framesTotal
+                    staleTicks = 0
+                } else if (_connected.value) {
+                    staleTicks++
+                }
+                if (staleTicks >= STALE_TICKS && e.framesTotal > 0) {
+                    staleTicks = 0
+                    recoverLiveview(e)
                 }
                 delay(500)
             }
@@ -459,7 +651,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun startEngine(net: Network, url: String, watch: Boolean): LiveviewEngine {
         val e = LiveviewEngine(net, renderer)
-        e.assistHistogram = _assist.value.histogram
+        val a = _assist.value
+        e.assistHistogram = a.histogram
+        e.assistRgbHistogram = a.rgbHistogram
+        e.assistMeter = a.meter
         e.start(viewModelScope, url)
         startStatsTicker(e)
         if (watch) startLiveviewWatchdog(e)
@@ -517,6 +712,41 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         _status.value = if (f != null) "取景无画面：" + f else "取景中"
     }
 
+    @Volatile
+    private var recovering: Boolean = false
+
+    /**
+     * 取景静默停帧后的自动恢复。
+     *
+     * 做法与首帧看门狗一致：关掉旧流水线、重新要一个取景 URL、重新拉起。
+     * 加 [recovering] 守卫是因为恢复本身要花几秒，期间健康检查会再次触发，
+     * 不挡住就会连开好几条流水线，反而把相机搞乱。
+     */
+    private fun recoverLiveview(dead: LiveviewEngine) {
+        if (recovering || !_connected.value) return
+        recovering = true
+        viewModelScope.launch {
+            try {
+                _status.value = "取景停帧，正在重连…"
+                repo.logLine("取景停帧（帧数停在 " + dead.framesTotal + "），自动重连")
+                retireEngine(dead)
+                dead.stop()
+                val url = repo.restartLiveview()
+                val net = repo.network ?: throw IllegalStateException("相机网络已断开")
+                engine = startEngine(net, url, watch = true)
+                reconnectCount++
+                liveviewFailure = null
+                restoreStatus()
+            } catch (ex: Exception) {
+                repo.logLine("自动重连失败：" + (ex.message ?: ""))
+                liveviewFailure = ex.message ?: "重连失败"
+                _status.value = "重连失败：" + (ex.message ?: "")
+            } finally {
+                recovering = false
+            }
+        }
+    }
+
     /** 保留一条已停止流水线的诊断，避免重试覆盖掉第一次的字节级证据。 */
     private fun retireEngine(e: LiveviewEngine?) {
         if (e == null) return
@@ -542,11 +772,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     val list = repo.availableMethods()
                     if (list.isNotEmpty()) liveApiList = list
                 }
+                // 存储卡与电量变化很慢，16 秒一次；它们要单独发请求，不能每轮都问
+                if (n % 8 == 1) {
+                    lastStorage = repo.storageInfo()
+                    lastBattery = repo.batteryLevel()
+                }
                 val e = repo.readCameraEvent()
                 if (e != null) {
                     val now = System.currentTimeMillis()
                     val keepEv = now < evHoldUntil
                     val keepTimer = now < selfTimerHoldUntil
+                    val api = liveApiList
                     _camInfo.value = CameraInfo(
                         ev = if (keepEv) _camInfo.value.ev else e.exposureCompensation,
                         evMin = e.exposureCompensationMin,
@@ -561,9 +797,21 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                         shutter = e.shutterSpeed,
                         // 用 EV 范围判断，而不是可用列表（见 CameraInfo.canSetEv 的说明）
                         canSetEv = e.exposureCompensationMax > e.exposureCompensationMin,
-                        canSelfTimer = liveApiList.contains("setSelfTimer"),
-                        canZoom = liveApiList.contains("actZoom"),
+                        canSelfTimer = api.contains("setSelfTimer"),
+                        canZoom = api.contains("actZoom"),
                         evWriteFailed = _camInfo.value.evWriteFailed,
+                        canHalfPress = api.contains("actHalfPressShutter"),
+                        canTouchAf = api.contains("setTouchAFPosition"),
+                        canSetFocusMode = api.contains("setFocusMode"),
+                        canFocusStep = api.contains("actFocusStep"),
+                        canSetIso = api.contains("setIsoSpeedRate"),
+                        canSetShutter = api.contains("setShutterSpeed"),
+                        canSetFNumber = api.contains("setFNumber"),
+                        focusModeCandidates = e.focusModeCandidates,
+                        isoCandidates = e.isoSpeedRateCandidates,
+                        shutterCandidates = e.shutterSpeedCandidates,
+                        fNumberCandidates = e.fNumberCandidates,
+                        lastAction = _camInfo.value.lastAction,
                     )
                 }
                 delay(2000)
@@ -620,6 +868,234 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { repo.actZoom(direction, movement) }
     }
 
+    // ---------------------------------------------------------------- 对焦
+
+    /**
+     * 半按对焦。
+     *
+     * 相机支持就按下去；不支持就**什么都不做并说明原因**，
+     * 而不是假装按了 —— 用户最怕的是"我按了，它没反应，也说不清为什么"。
+     */
+    fun halfPressFocus() {
+        viewModelScope.launch {
+            val ok = repo.actHalfPressShutter()
+            if (!ok) {
+                setLastAction("这台相机不支持半按对焦")
+                showToast("这台相机不支持半按对焦")
+            } else {
+                _halfPressed.value = true
+                setLastAction("半按对焦已锁定，再按取消")
+            }
+        }
+    }
+
+    fun releaseFocus() {
+        viewModelScope.launch {
+            repo.cancelHalfPressShutter()
+            _halfPressed.value = false
+        }
+    }
+
+    /**
+     * AF 键：按一次锁定对焦，再按一次松开。
+     *
+     * 为什么是切换而不是"按住才有效"：这是一块触屏，不是真正的快门按钮。
+     * 按住不放意味着手指要一直压在按钮上，就没法同时去点曝光或调焦点了。
+     */
+    fun toggleHalfPress() {
+        if (_halfPressed.value) releaseFocus() else halfPressFocus()
+    }
+
+    private val _halfPressed = MutableStateFlow(false)
+    val halfPressed: StateFlow<Boolean> = _halfPressed.asStateFlow()
+
+    /**
+     * 点按对焦。坐标是**画面归一化坐标**（0..1）。
+     *
+     * 失败时明确告诉用户"这台机器不支持点对焦"，避免误以为卡死。
+     */
+    fun tapToFocus(nx: Float, ny: Float) {
+        viewModelScope.launch {
+            val s = _stats.value
+            val ok = repo.setTouchAFPosition(nx, ny, s.width, s.height)
+            if (ok) {
+                _focusMark.value = FocusMark(nx, ny, System.currentTimeMillis())
+                setLastAction("点对焦 (" + fmt2(nx) + ", " + fmt2(ny) + ") 成功")
+            } else {
+                setLastAction("点对焦被相机拒绝（该机型可能不支持）")
+                showToast("这台相机不支持点按对焦")
+            }
+        }
+    }
+
+    /** 手动对焦步进（+ / −）。只有相机声明支持 actFocusStep 时才显示按钮。 */
+    fun focusStep(near: Boolean) {
+        viewModelScope.launch {
+            val ok = repo.actFocusStep(if (near) "near" else "far", "1step")
+            if (!ok) {
+                setLastAction("手动对焦步进不被支持")
+                showToast("这台相机不支持手动对焦步进")
+            }
+        }
+    }
+
+    /** 切换对焦模式（AF-S / AF-C / MF …）。候选值来自 getEvent。 */
+    fun cycleFocusMode() {
+        val info = _camInfo.value
+        val cands = info.focusModeCandidates
+        if (cands.isEmpty()) {
+            showToast("相机未报告可选对焦模式")
+            return
+        }
+        val idx = cands.indexOf(info.focusMode)
+        val next = cands[(idx + 1) % cands.size]
+        viewModelScope.launch {
+            val ok = repo.setFocusMode(next)
+            setLastAction(
+                if (ok) "对焦模式 → " + next
+                else "对焦模式切换被拒绝（" + next + "）"
+            )
+            if (ok) {
+                // 立刻在本地显示，避免等下一次轮询（2 秒）才有反馈
+                selfTimerHoldUntil = 0L
+                _camInfo.value = _camInfo.value.copy(focusMode = next)
+            } else {
+                showToast("对焦模式切换被相机拒绝")
+            }
+        }
+    }
+
+    // -------------------------------------------------------- 曝光三要素写入
+    //
+    // 这三项在 a6000/a6300 上通常不可写。按钮只在 getAvailableApiList 明确
+    // 列出对应方法时才出现（见 CameraInfo.canSetIso 等），点下去失败也会说实话。
+
+    fun stepIso() = cycleFromCandidates(
+        values = _camInfo.value.isoCandidates,
+        current = _camInfo.value.iso,
+        writer = { repo.setIsoSpeedRate(it) },
+        apply = { v -> _camInfo.value = _camInfo.value.copy(iso = v) },
+        label = "ISO",
+    )
+
+    fun stepShutter() = cycleFromCandidates(
+        values = _camInfo.value.shutterCandidates,
+        current = _camInfo.value.shutter,
+        writer = { repo.setShutterSpeed(it) },
+        apply = { v -> _camInfo.value = _camInfo.value.copy(shutter = v) },
+        label = "快门",
+    )
+
+    fun stepAperture() = cycleFromCandidates(
+        values = _camInfo.value.fNumberCandidates,
+        current = _camInfo.value.fNumber,
+        writer = { repo.setFNumber(it) },
+        apply = { v -> _camInfo.value = _camInfo.value.copy(fNumber = v) },
+        label = "光圈",
+    )
+
+    /**
+     * 在候选值里循环到下一个并写进相机。
+     *
+     * 写成通用函数而不是三份复制：三个参数的"取候选、找当前位置、写、失败提示"
+     * 逻辑完全一样，复制三遍只会让改动（比如加防抖）漏掉其中一两个。
+     */
+    private fun cycleFromCandidates(
+        values: List<String>,
+        current: String,
+        writer: suspend (String) -> Boolean,
+        apply: (String) -> Unit,
+        label: String,
+    ) {
+        if (values.isEmpty()) {
+            showToast("相机未报告" + label + "可选值")
+            return
+        }
+        val idx = values.indexOf(current)
+        val next = values[(idx + 1) % values.size]
+        viewModelScope.launch {
+            val ok = writer(next)
+            if (ok) {
+                apply(next)
+                setLastAction(label + " → " + next)
+            } else {
+                setLastAction(label + "写入被拒绝（" + next + "）")
+                showToast("相机不接受" + label + "写入，这个参数只能读取")
+            }
+        }
+    }
+
+    private fun setLastAction(msg: String) {
+        _camInfo.value = _camInfo.value.copy(lastAction = msg)
+    }
+
+    private fun fmt2(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+
+    // ------------------------------------------------------------ 间隔拍摄
+
+    /**
+     * 间隔拍摄（延时/间隔）开关。
+     *
+     * 实现就是"每次拍完再等一段时间拍下一张"。不用 while 死循环：
+     * 每轮结束后检查 [intervalRunning]，用户随时可以停。
+     *
+     * **不做快门优先**：间隔拍摄期间手动快门按钮仍然可用，
+     * 想插一张就插一张，这在实拍里很常用。
+     */
+    fun toggleInterval() {
+        if (_intervalRunning.value) {
+            _intervalRunning.value = false
+            _intervalCount.value = 0
+            showToast("间隔拍摄已停止（共 " + intervalShotCount + " 张）")
+            return
+        }
+        val seconds = intervalSeconds
+        if (seconds <= 0) {
+            showToast("间隔秒数无效")
+            return
+        }
+        _intervalRunning.value = true
+        intervalShotCount = 0
+        showToast("间隔拍摄开始：每 " + seconds + " 秒一张")
+        intervalJob = viewModelScope.launch {
+            while (isActive && _intervalRunning.value) {
+                if (!_connected.value) break
+                captureOnce(showPreview = false)
+                intervalShotCount++
+                _intervalCount.value = intervalShotCount
+                delay(seconds * 1000L)
+            }
+            _intervalRunning.value = false
+            _intervalCount.value = 0
+        }
+    }
+
+    fun setIntervalSeconds(v: Int) {
+        _intervalSecs.value = v.coerceIn(2, 3600)
+        prefs.edit().putInt(KEY_INTERVAL, _intervalSecs.value).apply()
+    }
+
+    /** 长按间隔胶囊：在常用档位之间循环。 */
+    fun cycleIntervalSeconds() {
+        val seq = INTERVAL_CHOICES
+        val idx = seq.indexOf(_intervalSecs.value)
+        setIntervalSeconds(seq[(idx + 1) % seq.size])
+        showToast("间隔 " + _intervalSecs.value + " 秒（长按可改）")
+    }
+
+    val intervalActive: StateFlow<Boolean> get() = _intervalRunning.asStateFlow()
+    val intervalShots: StateFlow<Int> get() = _intervalCount.asStateFlow()
+    val intervalSecs: Int get() = _intervalSecs.value
+
+    /**
+     * 上一次点对焦的位置，UI 用它画一个短暂的方框。null 表示不显示。
+     *
+     * 必须是 StateFlow 而不是普通变量：界面靠它驱动 LaunchedEffect 做 1.5 秒倒计时，
+     * 普通变量改了不会触发重组，方框就永远不会出现。
+     */
+    private val _focusMark = MutableStateFlow<FocusMark?>(null)
+    val focusMark: StateFlow<FocusMark?> = _focusMark.asStateFlow()
+
     /**
      * 清除「最近拍摄」预览。
      *
@@ -630,39 +1106,83 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         _photoInfo.value = ""
     }
 
+    /**
+     * 拍照。
+     *
+     * ## 两段式（这次改的重点）
+     *
+     * 旧实现把"按快门"和"下载 postview"绑在一起，按钮要等整套流程走完才恢复。
+     * 实测一次拍照 2.5 秒、下载再 1~3 秒，等于按一下卡四五秒 ——
+     * 用户感受到的就是"对焦按键不太灵敏"。
+     *
+     * 现在拆开：actTakePicture 一返回就放开按钮、恢复预览状态，
+     * postview 在后台慢慢取，取到了再挂到左下角。
+     */
     fun takePicture() {
-        if (_busy.value || !_connected.value) return
-        viewModelScope.launch {
-            _busy.value = true
-            _status.value = "拍照中…"
-            try {
-                val t0 = System.currentTimeMillis()
-                val url = repo.takePicture()
-                val ms = System.currentTimeMillis() - t0
-                if (url == null) {
-                    _status.value = "拍照失败：相机没返回图片地址"
-                } else {
-                    val bytes = repo.downloadPostview(url)
-                    if (bytes == null) {
-                        _status.value = "图片下载失败"
-                    } else {
-                        val bmp = withContext(Dispatchers.IO) {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        }
-                        _photo.value = bmp
-                        val w = bmp?.width ?: 0
-                        val h = bmp?.height ?: 0
-                        _photoInfo.value = w.toString() + "x" + h + "  " +
-                            (bytes.size / 1024) + " KB  " + ms + " ms"
-                    }
-                }
-            } catch (ex: Exception) {
-                _status.value = "拍照失败：" + (ex.message ?: "")
-            } finally {
-                _busy.value = false
-                if (_connected.value) restoreStatus()
-            }
+        if (!_connected.value || _shooting.value) return
+        viewModelScope.launch { captureOnce(showPreview = true) }
+    }
+
+    private val _shooting = MutableStateFlow(false)
+    val shooting: StateFlow<Boolean> = _shooting.asStateFlow()
+
+    @Volatile
+    private var shotInFlight = false
+
+    /**
+     * 拍一张。
+     *
+     * @param showPreview 是否把结果显示在大图位置。间隔拍摄时关掉 ——
+     *   否则每张都会闪一次预览，而且 Bitmap 会一直占着内存。
+     */
+    private suspend fun captureOnce(showPreview: Boolean) {
+        if (shotInFlight || !_connected.value) return
+        shotInFlight = true
+        _shooting.value = true
+
+        var url: String? = null
+        var ms = 0L
+        try {
+            val t0 = System.currentTimeMillis()
+            url = repo.takePicture()
+            ms = System.currentTimeMillis() - t0
+        } catch (ex: Exception) {
+            _status.value = "拍照失败：" + (ex.message ?: "")
+            shotInFlight = false
+            _shooting.value = false
+            if (_connected.value) restoreStatus()
+            return
         }
+
+        // —— 快门动作到此为止：立刻放开按钮，后面都是后台活 ——
+        shotInFlight = false
+        _shooting.value = false
+
+        if (url == null) {
+            _status.value = "拍照失败：相机没返回图片地址"
+            if (_connected.value) restoreStatus()
+            return
+        }
+        if (showPreview) _status.value = "已拍摄（" + ms + " ms），后台取回预览…"
+
+        val bytes = repo.downloadPostview(url)
+        if (bytes == null) {
+            if (showPreview) showToast("已拍摄，但预览图下载失败")
+            if (_connected.value) restoreStatus()
+            return
+        }
+        val bmp = withContext(Dispatchers.IO) {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        val info = (bmp?.width ?: 0).toString() + "x" + (bmp?.height ?: 0) + "  " +
+            (bytes.size / 1024) + " KB  " + ms + " ms"
+        if (showPreview) {
+            _photo.value = bmp
+            _photoInfo.value = info
+        }
+        // 存储卡剩余张数会变，拍完主动刷新一次，别让用户等到 16 秒后的轮询
+        lastStorage = repo.storageInfo()
+        if (_connected.value) restoreStatus()
     }
 
     /**
@@ -684,6 +1204,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val s = _stats.value
         val c = _camInfo.value
         val w = _wifi.value
+        val a = _assist.value
         val extras = listOf(
             "状态" to _status.value,
             "连接" to if (_connected.value) "已连接" else "未连接",
@@ -695,9 +1216,25 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             "解码耗时" to s.decodeMs.toString() + " ms",
             "绘制耗时" to s.drawMs.toString() + " ms",
             "跳帧" to s.skipped.toString(),
+            "自动重连" to (reconnectCount.toString() + " 次"),
             "曝光模式" to c.exposureMode,
             "可写 EV" to (c.canSetEv.toString() + "  (范围 " + c.evMin + " .. " + c.evMax + ")"),
             "可写定时自拍" to c.canSelfTimer.toString(),
+            "半按对焦" to c.canHalfPress.toString(),
+            "点按对焦" to c.canTouchAf.toString(),
+            "对焦模式可写" to (c.canSetFocusMode.toString() + " 候选=" + c.focusModeCandidates),
+            "对焦步进" to c.canFocusStep.toString(),
+            "可写 ISO/快门/光圈" to (c.canSetIso.toString() + "/" + c.canSetShutter + "/" + c.canSetFNumber),
+            "ISO 候选" to (if (c.isoCandidates.isEmpty()) "(相机未报告)" else c.isoCandidates.joinToString(",")),
+            "快门候选" to (if (c.shutterCandidates.isEmpty()) "(相机未报告)" else c.shutterCandidates.joinToString(",")),
+            "光圈候选" to (if (c.fNumberCandidates.isEmpty()) "(相机未报告)" else c.fNumberCandidates.joinToString(",")),
+            "存储" to (s.storage?.summary() ?: "(相机未报告)"),
+            "电量" to (s.battery?.let { it.toString() + "%" } ?: "(相机未报告)"),
+            "最近操作" to c.lastAction,
+            "辅助" to ("网格=" + a.grid + " 峰值=" + a.peaking + " 遮幅=" + a.mask +
+                " 安全框=" + a.guide + " 显示=" + a.colorMode +
+                " 翻转=" + a.flipH + "/" + a.flipV + " 示波器=" + a.meter +
+                " 变焦=" + String.format("%.2f", a.zoom)),
             "最近参数写入" to lastWriteResult,
             "取景分帧" to (engine?.adoptedFraming?.name ?: "(未启动)"),
             "取景字节" to ((engine?.bytesRead ?: 0L).toString() + " B"),
@@ -709,9 +1246,16 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) {
             "(渲染器未就绪)"
         }
+        // 上次崩溃的堆栈：只在本地，用户点复制才会离开设备
+        val crash = try {
+            CrashLog.lastCrash(getApplication<Application>())
+        } catch (e: Exception) {
+            ""
+        }
+        val tail = if (crash.isBlank()) "" else "\n--- 上次崩溃记录（本机）---\n" + crash
         return Diagnostics.build(
             getApplication<Application>(),
-            repo.logText() + "\n" + liveviewSection() + "--- 渲染自检 ---\n" + render,
+            repo.logText() + "\n" + liveviewSection() + "--- 渲染自检 ---\n" + render + tail,
             extras,
         )
     }
@@ -739,16 +1283,42 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         return sb.toString()
     }
 
+    /**
+     * 能力探针：让相机把自己的底牌一次亮清楚。
+     *
+     * 报告内容全部只读，不改相机状态，随时可以跑。
+     * 唯一用途是回答"这个功能到底能不能做" —— 有了它就不用再靠猜。
+     */
+    fun probeCapabilities(onDone: (String) -> Unit) {
+        if (!_connected.value) {
+            onDone("尚未连接相机。\n请先连上相机热点并进入遥控模式，再跑探针。")
+            return
+        }
+        viewModelScope.launch {
+            val text = try {
+                "--- 连接日志 ---\n" + repo.logText() + "\n" + repo.probeReport()
+            } catch (e: Exception) {
+                "探针失败：" + (e.message ?: e.toString())
+            }
+            onDone(text)
+        }
+    }
+
     fun disconnect() {
         viewModelScope.launch {
             statsJob?.cancel()
             statusJob?.cancel()
             evJob?.cancel()
             watchdogJob?.cancel()
+            intervalJob?.cancel()
+            _intervalRunning.value = false
+            _intervalCount.value = 0
             retireEngine(engine)
             engine?.stop()
             engine = null
             RefreshRate.setLowPower(false)
+            _halfPressed.value = false
+            SessionService.stop(getApplication<Application>())
             repo.disconnect()
             _connected.value = false
             _stats.value = CameraStats()
@@ -763,7 +1333,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         statusJob?.cancel()
         evJob?.cancel()
         watchdogJob?.cancel()
+        intervalJob?.cancel()
         engine?.stop()
+        // ViewModel 被回收说明界面已经彻底离开，保活服务没有存在的理由了。
+        // 不停的话会留一个前台通知在状态栏，用户会以为是坏事。
+        SessionService.stop(getApplication<Application>())
         repo.disconnect()
         super.onCleared()
     }
@@ -775,6 +1349,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
         /** 首帧看门狗：超过这个时长没有任何取景帧就重启取景流 */
         private const val FIRST_FRAME_TIMEOUT_MS = 9000L
+
+        /** 统计轮询 500ms 一次；连续这么多次帧数不涨（=10 秒）判定为静默停帧 */
+        private const val STALE_TICKS = 20
         private const val ERR_EV = "曝光补偿写入被相机拒绝（曝光模式 "
         private const val KEY_SCALE = "scaleMode"
         private const val KEY_SHARPEN = "sharpen"
@@ -782,8 +1359,19 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_PEAK = "assistPeaking"
         private const val KEY_PEAK_COLOR = "assistPeakColor"
         private const val KEY_HISTOGRAM = "assistHistogram"
+        private const val KEY_RGB_HIST = "assistRgbHistogram"
+        private const val KEY_MASK = "assistMask"
+        private const val KEY_GUIDE = "assistGuide"
+        private const val KEY_COLOR_MODE = "assistColorMode"
+        private const val KEY_FLIP_H = "assistFlipH"
+        private const val KEY_FLIP_V = "assistFlipV"
+        private const val KEY_METER = "assistMeter"
+        private const val KEY_INTERVAL = "intervalSeconds"
 
         /** 与 LiveviewRenderer.MAX_ZOOM 保持一致（那边是渲染上限，这边是手势上限） */
         private const val MAX_ZOOM = 6f
+
+        /** 长按间隔胶囊时循环的档位（秒） */
+        private val INTERVAL_CHOICES = listOf(3, 5, 10, 15, 30, 60, 120, 300)
     }
 }

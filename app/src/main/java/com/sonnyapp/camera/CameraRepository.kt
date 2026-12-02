@@ -327,6 +327,136 @@ class CameraRepository(private val context: Context) {
         }
     }
 
+    // -------------------------------------------------------- 对焦 / 快门
+    //
+    // 这一组全部"相机说了算"：不支持就返回 false，由上层决定退回什么行为。
+    // 绝不在本地假装成功 —— 用户按了没反应比按钮根本不存在更让人恼火。
+
+    suspend fun actHalfPressShutter(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            api?.actHalfPressShutter() ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun cancelHalfPressShutter(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            api?.cancelHalfPressShutter() ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun setFocusMode(mode: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            api?.setFocusMode(mode) ?: false
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 点按对焦。
+     *
+     * 传进来的是**图像归一化坐标**（0..1）；相机要的是取景原始像素坐标，
+     * 640x424 是这台相机的固定输出尺寸。尺寸未知时按 640x424 兜底。
+     */
+    suspend fun setTouchAFPosition(nx: Float, ny: Float, w: Int, h: Int): Boolean =
+        withContext(Dispatchers.IO) {
+            val fw = if (w > 0) w else 640
+            val fh = if (h > 0) h else 424
+            val x = (nx.coerceIn(0f, 1f) * (fw - 1)).toInt()
+            val y = (ny.coerceIn(0f, 1f) * (fh - 1)).toInt()
+            try {
+                api?.setTouchAFPosition(x, y) ?: false
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+    suspend fun actFocusStep(direction: String, movement: String): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                api?.actFocusStep(direction, movement) ?: false
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+    // -------------------------------------------------------- 曝光三要素
+
+    suspend fun setIsoSpeedRate(v: String): Boolean = withContext(Dispatchers.IO) {
+        try { api?.setIsoSpeedRate(v) ?: false } catch (e: Exception) { false }
+    }
+
+    suspend fun setShutterSpeed(v: String): Boolean = withContext(Dispatchers.IO) {
+        try { api?.setShutterSpeed(v) ?: false } catch (e: Exception) { false }
+    }
+
+    suspend fun setFNumber(v: String): Boolean = withContext(Dispatchers.IO) {
+        try { api?.setFNumber(v) ?: false } catch (e: Exception) { false }
+    }
+
+    // ---------------------------------------------------------------- 资源
+
+    /** 存储卡状态。读不到时返回 null —— 界面就不显示这一项。 */
+    suspend fun storageInfo(): StorageInfo? = withContext(Dispatchers.IO) {
+        val raw = try {
+            api?.getStorageInformationRaw()
+        } catch (e: Exception) {
+            null
+        } ?: return@withContext null
+        val shots = jsonFirstNumber(raw, "numberOfRecordableImages")
+        if (shots == null) return@withContext null
+        StorageInfo(
+            remainingImages = shots.toInt(),
+            availableBytes = jsonFirstNumber(raw, "availableCapacity") ?: 0L,
+            totalBytes = jsonFirstNumber(raw, "totalCapacity") ?: 0L,
+        )
+    }
+
+    /** 电量百分比。a6000 多数固件不提供，返回 null。 */
+    suspend fun batteryLevel(): Int? = withContext(Dispatchers.IO) {
+        val raw = try {
+            api?.getBatteryInfoRaw()
+        } catch (e: Exception) {
+            null
+        } ?: return@withContext null
+        // 两种已知拼写：batteryInfo:"87%"  /  batteryLevel:87
+        val v = jsonFirstNumber(raw, "batteryLevel")
+            ?: jsonFirstNumber(raw, "batteryInfo")
+            ?: jsonFirstNumber(raw, "batteryRemain")
+        v?.toInt()
+    }
+
+    /** 完整能力探针报告（只读）。 */
+    suspend fun probeReport(): String = withContext(Dispatchers.IO) {
+        val a = api ?: throw IllegalStateException("尚未连接相机")
+        a.probeReport()
+    }
+
+    /**
+     * 取 "key":123 里的第一个整数。
+     *
+     * 用 Long 解析 —— 存储容量是 31195152384 这种量级，按 Int 解会直接溢出成 null，
+     * 界面上表现为"存储信息读不到"，而实际是解析写错了。
+     */
+    private fun jsonFirstNumber(raw: String, key: String): Long? {
+        val marker = "\"" + key + "\":"
+        val i = raw.indexOf(marker)
+        if (i < 0) return null
+        var s = i + marker.length
+        // 跳过引号与前导空白（"batteryInfo":"87%" 这种带引号的写法）
+        while (s < raw.length && (raw[s] == '"' || raw[s] == ' ')) s++
+        var e = s
+        if (e < raw.length && (raw[e] == '-' || raw[e] == '+')) e++
+        val ds = e
+        while (e < raw.length && raw[e].isDigit()) e++
+        if (e == ds) return null
+        return raw.substring(s, e).toLongOrNull()
+    }
+
     /**
      * 当前状态下相机允许调用的方法（可能随状态变化）。
      *

@@ -319,7 +319,16 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadSelected() {
         val ids = _selected.value
         if (ids.isEmpty() || downloadJob?.isActive == true) return
-        val targets = _groups.value.flatMap { it.items }.filter { ids.contains(it.id) }
+        // 只下载 JPEG：RAW/视频在 DLNA 侧下载极慢而且多数场景用不上。
+        // 这是"用户明确打开"的过滤器，默认关闭 —— 悄悄跳过文件比慢更糟。
+        val onlyJpg = BackupService.config().onlyJpg
+        val picked = _groups.value.flatMap { it.items }.filter { ids.contains(it.id) }
+        val targets = if (onlyJpg) picked.filter { isJpegTitle(it.title) } else picked
+        val skipped = picked.size - targets.size
+        if (targets.isEmpty()) {
+            _status.value = "所选项目都不是 JPEG（已开启「只下载 JPEG」）"
+            return
+        }
         val treeUri = _saveTreeUri.value
 
         val gate = Semaphore(_concurrency.value)
@@ -384,7 +393,8 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.awaitAll().forEach { if (it) okCount++ else failCount++ }
             }
-            _status.value = "下载完成：成功 " + okCount + "，失败 " + failCount
+            _status.value = "下载完成：成功 " + okCount + "，失败 " + failCount +
+                (if (skipped > 0) "，跳过 " + skipped + " 个非 JPEG" else "")
             _selected.value = emptySet()
         }
     }
@@ -588,3 +598,12 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 }
+
+/**
+ * 按 DLNA 标题判断是不是 JPEG。
+ *
+ * 只认扩展名，不看 MIME —— 相机的 DIDL 里 MIME 常常是
+ * application/octet-stream，靠它判断会全部落空。
+ */
+private fun isJpegTitle(title: String): Boolean =
+    title.endsWith(".jpg", true) || title.endsWith(".jpeg", true)

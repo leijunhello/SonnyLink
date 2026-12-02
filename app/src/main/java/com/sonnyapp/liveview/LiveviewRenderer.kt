@@ -59,6 +59,16 @@ class LiveviewRenderer {
     @Volatile
     var peakColor: PeakingColor = PeakingColor.RED
 
+    /** 水平翻转 / 垂直翻转。自拍、倒装云台、镜面构图时用。 */
+    @Volatile
+    var flipH: Boolean = false
+    @Volatile
+    var flipV: Boolean = false
+
+    /** 显示变换（原始 / 单色 / 蓝通道 / 伪彩）。 */
+    @Volatile
+    var colorMode: ColorMode = ColorMode.NORMAL
+
     /** 数码变焦倍数（1 = 原始）。缩放只裁源矩形，不改变画面在黑边里的位置。 */
     @Volatile
     var zoom: Float = 1f
@@ -114,6 +124,8 @@ class LiveviewRenderer {
         sb.append("scaleMode=").append(scaleMode).append("  sharpen=").append(sharpen).append('\n')
         sb.append("peaking=").append(peaking).append('/').append(peakColor)
             .append("  zoom=").append(String.format("%.2f", zoom)).append('\n')
+        sb.append("colorMode=").append(colorMode)
+            .append("  flipH=").append(flipH).append("  flipV=").append(flipV).append('\n')
         sb.append("已绘制 ").append(framesDrawn).append(" 帧，跳过 ")
             .append(framesSkipped).append(" 帧，上次绘制 ").append(lastDrawMs).append(" ms\n")
         sb.append(gl.selfCheck())
@@ -222,6 +234,9 @@ class LiveviewRenderer {
         private var uSharpen = 0
         private var uPeak = 0
         private var uPeakColor = 0
+        private var uFlipH = 0
+        private var uFlipV = 0
+        private var uColorMode = 0
 
         private var viewW = 0
         private var viewH = 0
@@ -253,6 +268,9 @@ class LiveviewRenderer {
             uSharpen = GLES20.glGetUniformLocation(mp.id, "uSharpen")
             uPeak = GLES20.glGetUniformLocation(mp.id, "uPeak")
             uPeakColor = GLES20.glGetUniformLocation(mp.id, "uPeakColor")
+            uFlipH = GLES20.glGetUniformLocation(mp.id, "uFlipH")
+            uFlipV = GLES20.glGetUniformLocation(mp.id, "uFlipV")
+            uColorMode = GLES20.glGetUniformLocation(mp.id, "uColorMode")
 
             val ids = IntArray(1)
             GLES20.glGenTextures(1, ids, 0)
@@ -297,6 +315,9 @@ class LiveviewRenderer {
             GLES20.glUniform1f(uSharpen, sharpenAmount())
             GLES20.glUniform1f(uPeak, peaking.threshold)
             GLES20.glUniform3f(uPeakColor, peakColor.r, peakColor.g, peakColor.b)
+            GLES20.glUniform1f(uFlipH, if (flipH) 1f else 0f)
+            GLES20.glUniform1f(uFlipV, if (flipV) 1f else 0f)
+            GLES20.glUniform1f(uColorMode, colorModeCode())
             mp.draw(dstMin, dstMax, srcMin, srcMax, quad)
 
             // 把 NDC 目标矩形换算成"相对 View 的归一化矩形"给 UI 用
@@ -317,6 +338,14 @@ class LiveviewRenderer {
             SharpenLevel.OFF -> 0f
             SharpenLevel.WEAK -> 0.45f
             SharpenLevel.STRONG -> 0.95f
+        }
+
+        /** 与着色器里 applyColorMode 的分支一一对应。 */
+        private fun colorModeCode(): Float = when (colorMode) {
+            ColorMode.NORMAL -> 0f
+            ColorMode.MONO -> 1f
+            ColorMode.BLUE_ONLY -> 2f
+            ColorMode.FALSE_COLOR -> 3f
         }
 
         fun upload(bitmap: Bitmap): Boolean {
@@ -490,10 +519,18 @@ uniform vec2 uDstMin;
 uniform vec2 uDstMax;
 uniform vec2 uSrcMin;
 uniform vec2 uSrcMax;
+uniform float uFlipH;
+uniform float uFlipV;
 varying vec2 vTex;
 void main() {
     vec2 ndc = mix(uDstMin, uDstMax, aPos);
-    vTex = mix(uSrcMin, uSrcMax, aPos);
+    // 翻转在**源矩形**上做，而不是在最终 uv 上做 1.0-uv：
+    // 变焦时源矩形只是画面的一部分，按 1.0-uv 翻会翻到画面外面去。
+    vec2 sMin = uSrcMin;
+    vec2 sMax = uSrcMax;
+    if (uFlipH > 0.5) { float t = sMin.x; sMin.x = sMax.x; sMax.x = t; }
+    if (uFlipV > 0.5) { float t = sMin.y; sMin.y = sMax.y; sMax.y = t; }
+    vTex = mix(sMin, sMax, aPos);
     gl_Position = vec4(ndc, 0.0, 1.0);
 }
 """
@@ -510,10 +547,35 @@ uniform vec2 uTexSize;
 uniform float uSharpen;
 uniform float uPeak;
 uniform vec3 uPeakColor;
+uniform float uColorMode;
 varying vec2 vTex;
 
 float lumaOf(vec3 rgb) {
     return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+/**
+ * 显示变换。
+ * 0 = 原始  1 = 单色  2 = 蓝通道灰度  3 = 伪彩色
+ *
+ * 伪彩按 IRE 分区上色。**这是近似**：取景流是 gamma 编码过的 JPEG，
+ * 不能当成线性亮度当示波器用，只能用来提示"这块是不是过曝/死黑"。
+ */
+vec3 applyColorMode(vec3 rgb) {
+    float l = lumaOf(rgb);
+    if (uColorMode > 2.5) {
+        if (l < 0.02)      return vec3(0.25, 0.00, 0.50);   // 死黑
+        else if (l < 0.10) return vec3(0.10, 0.20, 0.85);   // 暗部
+        else if (l < 0.35) return vec3(0.10, 0.70, 0.85);   // 阴影
+        else if (l < 0.55) return vec3(0.20, 0.80, 0.25);   // 中间调（最安全）
+        else if (l < 0.70) return vec3(0.95, 0.90, 0.20);   // 偏亮
+        else if (l < 0.88) return vec3(0.95, 0.55, 0.15);   // 高光警戒
+        else if (l < 0.98) return vec3(0.90, 0.20, 0.20);   // 接近溢出
+        else               return vec3(1.00, 0.00, 0.00);    // 死白
+    }
+    if (uColorMode > 1.5) return vec3(rgb.b);
+    if (uColorMode > 0.5) return vec3(l);
+    return rgb;
 }
 
 vec4 cubicWeights(float x) {
@@ -558,6 +620,10 @@ void main() {
         vec3 blur = (n.rgb + s.rgb + e.rgb + w.rgb) * 0.25;
         c.rgb = clamp(c.rgb + (c.rgb - blur) * uSharpen, 0.0, 1.0);
     }
+
+    // 先做显示变换，再叠峰值 —— 否则单色/伪彩会把对焦标注一起吃掉
+    c.rgb = applyColorMode(c.rgb);
+
     // 峰值对焦：Sobel 式的十字梯度，超过阈值就染色。
     // 采样源纹理而不是放大后的 c —— 在原始 640x424 上算边缘，
     // 一条合焦线不会因为放大变焦而糊成一片。

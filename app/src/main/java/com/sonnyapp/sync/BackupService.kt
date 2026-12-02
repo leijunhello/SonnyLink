@@ -23,14 +23,27 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-/** 一条待归档记录。uri 指向已经下载到本机的文件（MediaStore 或 SAF）。 */
+/**
+ * 一条待归档记录。uri 指向已经下载到本机的文件（MediaStore 或 SAF）。
+ *
+ * [lastError] 与 [paused] 是两个不同的东西，别混：
+ *  - lastError：最近一次失败的原因，仅用于给用户看
+ *  - paused：已经失败到上限，**自动流程不再碰它**，但记录仍然留着
+ *
+ * 早期版本失败 5 次就直接从队列删掉。这在弱网下后果很糟：
+ * 用户眼看着照片一张张"消失"，既不知道去哪了，也没法补传。
+ * 现在改成永不自动丢弃，只暂停 —— 数据要么传上去，要么老实躺在队列里。
+ */
 data class BackupItem(
     val id: String,
     val name: String,
     val uri: String,
     val addedAt: Long,
     val tries: Int = 0,
-)
+    val lastError: String = "",
+) {
+    val paused: Boolean get() = tries >= BackupService.MAX_TRIES
+}
 
 data class BackupConfig(
     val url: String = "",
@@ -38,6 +51,10 @@ data class BackupConfig(
     val pass: String = "",
     val dir: String = "SonnyLink",
     val auto: Boolean = false,
+    /** 只下载 JPEG，跳过 RAW/视频 —— 这台相机的 DLNA 也只给 JPEG */
+    val onlyJpg: Boolean = false,
+    /** 归档成功后删除手机上的副本。默认关：删照片这种事不该替用户决定 */
+    val deleteAfterUpload: Boolean = false,
 ) {
     val ready: Boolean get() = url.isNotBlank()
 }
@@ -62,7 +79,10 @@ object BackupService {
 
     private const val TAG = "BackupService"
     private const val QUEUE_FILE = "backup_queue.json"
-    private const val MAX_TRIES = 5
+
+    /** 失败到这个次数就暂停自动重试。**不是删除** —— 见 BackupItem 的说明。 */
+    const val MAX_TRIES = 5
+
     private const val MAX_BYTES = 200L * 1024 * 1024
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -100,6 +120,8 @@ object BackupService {
             pass = p.getString(KEY_PASS, "") ?: "",
             dir = p.getString(KEY_DIR, "SonnyLink") ?: "SonnyLink",
             auto = p.getBoolean(KEY_AUTO, false),
+            onlyJpg = p.getBoolean(KEY_ONLY_JPG, false),
+            deleteAfterUpload = p.getBoolean(KEY_DELETE_AFTER, false),
         )
     }
 
@@ -111,6 +133,8 @@ object BackupService {
             .putString(KEY_PASS, cfg.pass)
             .putString(KEY_DIR, cfg.dir.trim())
             .putBoolean(KEY_AUTO, cfg.auto)
+            .putBoolean(KEY_ONLY_JPG, cfg.onlyJpg)
+            .putBoolean(KEY_DELETE_AFTER, cfg.deleteAfterUpload)
             .apply()
     }
 
@@ -171,6 +195,32 @@ object BackupService {
     }
 
     fun uploadNow() {
+        startUpload(null)
+    }
+
+    /** 只传某一条（用户在队列里点"传这张"）。 */
+    fun uploadOne(context: Context, id: String) {
+        init(context)
+        startUpload(id)
+    }
+
+    /** 把某一条的失败计数清零，让它重新进入自动队列。 */
+    fun retryItem(context: Context, id: String) {
+        init(context)
+        val c = app ?: return
+        _items.value = _items.value.map {
+            if (it.id == id) it.copy(tries = 0, lastError = "") else it
+        }
+        saveQueue(c, _items.value)
+        _status.value = "已重置重试次数"
+    }
+
+    /**
+     * 上传主流程。
+     *
+     * @param onlyId 非空时只传这一条；为空时传全队列（跳过已暂停的）。
+     */
+    private fun startUpload(onlyId: String?) {
         val c = app ?: return
         if (_running.value) return
         val cfg = config()
@@ -178,9 +228,15 @@ object BackupService {
             _status.value = "未配置 NAS 地址"
             return
         }
-        val queue = _items.value
-        if (queue.isEmpty()) {
+        val all = _items.value
+        if (all.isEmpty()) {
             _status.value = "队列为空"
+            return
+        }
+        // 自动流程跳过暂停项；手动单条上传不看暂停（用户点了就是要传）
+        val queue = if (onlyId != null) all.filter { it.id == onlyId } else all.filterNot { it.paused }
+        if (queue.isEmpty()) {
+            _status.value = "没有待上传的项（" + all.size + " 条已暂停，可逐条重试）"
             return
         }
 
@@ -204,27 +260,48 @@ object BackupService {
                 _status.value = "上传中 " + item.name
                 val bytes = readBytes(c, item.uri)
                 if (bytes == null) {
-                    // 本地文件没了（用户删了照片）：直接从队列移除，不算失败
+                    // 本地文件没了（用户删了照片 / SAF 授权失效）：从队列移除并说明原因
                     removeItem(c, item.id)
+                    _status.value = item.name + " 已不在本机，已从队列移除"
                     continue
                 }
                 val st = client.put(remoteDir + "/" + item.name, bytes, mimeOf(item.name))
                 if (st in 200..299) {
                     ok++
                     removeItem(c, item.id)
+                    if (cfg.deleteAfterUpload) deleteLocal(c, item.uri)
                 } else {
                     failed++
+                    val msg = client.lastError ?: ("HTTP " + st)
                     val tries = item.tries + 1
-                    if (tries >= MAX_TRIES) {
-                        removeItem(c, item.id)
-                    } else {
-                        _items.value = _items.value.map { if (it.id == item.id) it.copy(tries = tries) else it }
-                        saveQueue(c, _items.value)
+                    // 注意：这里**只更新状态，不删除**
+                    _items.value = _items.value.map {
+                        if (it.id == item.id) it.copy(tries = tries, lastError = msg) else it
                     }
+                    saveQueue(c, _items.value)
                 }
             }
-            _status.value = "归档完成：成功 " + ok + "，失败 " + failed
+            _status.value = if (failed == 0) {
+                "归档完成：成功 " + ok + " 张"
+            } else {
+                "归档完成：成功 " + ok + "，失败 " + failed + "（失败的仍在队列里）"
+            }
             _running.value = false
+        }
+    }
+
+    /**
+     * 删掉手机上已经归档成功的副本。
+     *
+     * 只对 MediaStore 的 content:// 生效，且**只在用户明确打开"归档后删除"时**调用。
+     * 失败一律忽略 —— 删不掉不是错误，用户手上还有照片。
+     */
+    private fun deleteLocal(c: Context, uri: String) {
+        try {
+            val u = Uri.parse(uri)
+            if (u.scheme == "content") c.contentResolver.delete(u, null, null)
+        } catch (e: Exception) {
+            Log.w(TAG, "删除本地副本失败: " + e.message)
         }
     }
 
@@ -322,6 +399,7 @@ object BackupService {
                         uri = o.optString("uri"),
                         addedAt = o.optLong("addedAt"),
                         tries = o.optInt("tries"),
+                        lastError = o.optString("lastError"),
                     )
                 )
             }
@@ -343,6 +421,7 @@ object BackupService {
                         put("uri", it.uri)
                         put("addedAt", it.addedAt)
                         put("tries", it.tries)
+                        put("lastError", it.lastError)
                     }
                 )
             }
@@ -357,4 +436,6 @@ object BackupService {
     private const val KEY_PASS = "davPass"
     private const val KEY_DIR = "davDir"
     private const val KEY_AUTO = "davAuto"
+    private const val KEY_ONLY_JPG = "davOnlyJpg"
+    private const val KEY_DELETE_AFTER = "davDeleteAfter"
 }

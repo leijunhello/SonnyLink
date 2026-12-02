@@ -4,51 +4,46 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.opengl.GLSurfaceView
 import android.provider.Settings
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,28 +58,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.sonnyapp.CameraViewModel
+import com.sonnyapp.liveview.ColorMode
 import com.sonnyapp.liveview.LiveviewScaleMode
+import com.sonnyapp.liveview.MaskMode
+import com.sonnyapp.liveview.MeterMode
 import com.sonnyapp.liveview.SharpenLevel
 import com.sonnyapp.theme.Accent
 import com.sonnyapp.theme.ErrorRed
@@ -92,8 +89,6 @@ import com.sonnyapp.theme.Ink0
 import com.sonnyapp.theme.Ink1
 import com.sonnyapp.theme.Ink3
 import com.sonnyapp.theme.OkGreen
-import com.sonnyapp.theme.ScrimBottom
-import com.sonnyapp.theme.ScrimTop
 import com.sonnyapp.theme.TextHi
 import com.sonnyapp.theme.TextLo
 import com.sonnyapp.theme.TextMid
@@ -106,6 +101,9 @@ private val HUD_SHADOW = Shadow(color = Color(0xE6000000), blurRadius = 8f)
 /** 曝光滑杆容器的固定尺寸（用于把它精确对准画面右缘中点）。 */
 private val SLIDER_BOX_W = 58.dp
 private val SLIDER_BOX_H = 240.dp
+
+/** 快门簇的固定宽度：中间 78dp 给快门，两侧各留 76dp 给对焦键。 */
+private val SHUTTER_CLUSTER_W = 230.dp
 
 @Composable
 fun CameraScreen(vm: CameraViewModel = viewModel(), onBack: () -> Unit = {}) {
@@ -121,7 +119,6 @@ fun CameraScreen(vm: CameraViewModel = viewModel(), onBack: () -> Unit = {}) {
 private fun ConnectScreen(vm: CameraViewModel, onBack: () -> Unit) {
     val status by vm.status.collectAsState()
     val busy by vm.busy.collectAsState()
-    val log by vm.log.collectAsState()
     val ctx = LocalContext.current
     val wifi by vm.wifiState.collectAsState()
     var logOpen by remember { mutableStateOf(false) }
@@ -203,7 +200,8 @@ private fun ConnectScreen(vm: CameraViewModel, onBack: () -> Unit) {
             Spacer(Modifier.height(18.dp))
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .background(Ink1).padding(14.dp),
+                    .background(Ink1).padding(14.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
                 Text("连接失败", color = ErrorRed, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(6.dp))
@@ -230,9 +228,7 @@ private fun ConnectScreen(vm: CameraViewModel, onBack: () -> Unit) {
 @Composable
 private fun LiveviewScreen(vm: CameraViewModel) {
     val status by vm.status.collectAsState()
-    val busy by vm.busy.collectAsState()
     val stats by vm.stats.collectAsState()
-    val log by vm.log.collectAsState()
     val photo by vm.photo.collectAsState()
     val photoInfo by vm.photoInfo.collectAsState()
     val camInfo by vm.camInfo.collectAsState()
@@ -240,21 +236,38 @@ private fun LiveviewScreen(vm: CameraViewModel) {
     val sharpen by vm.sharpen.collectAsState()
     val assist by vm.assist.collectAsState()
     val toast by vm.toast.collectAsState()
+    val shooting by vm.shooting.collectAsState()
+    val halfPressed by vm.halfPressed.collectAsState()
+    val intervalOn by vm.intervalActive.collectAsState()
+    val intervalShots by vm.intervalShots.collectAsState()
+    val intervalSecs by vm.intervalSecsState.collectAsState()
+
     // 诊断报告在打开面板那一刻生成（含设备信息 + 连接日志）
     var diag by remember { mutableStateOf("") }
     var assistOpen by remember { mutableStateOf(false) }
+    var meterOpen by remember { mutableStateOf(false) }
+    var paramOpen by remember { mutableStateOf(false) }
+    var tapFocusMode by remember { mutableStateOf(false) }
+    var probe by remember { mutableStateOf("") }
+    var probeOpen by remember { mutableStateOf(false) }
 
-    // 极简为默认：常驻只有 取景画面 + 快门 + 相机参数。
-    // 「取景中」状态、fps 统计、断开、诊断日志 都收进 showExtras，点一下画面才出现。
-    // 竖屏时取景画面是中间一条，左右缘放按钮必然压在画面上 —— 挪到底部黑区
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     var showExtras by remember { mutableStateOf(false) }
     var tick by remember { mutableIntStateOf(0) }
     var logOpen by remember { mutableStateOf(false) }
     var photoOpen by remember { mutableStateOf(false) }
 
-    // 控件常驻：快门与 f/ISO 信息需始终可见。
-    // 想看纯净画面时点一下画面手动隐藏，再点恢复。
+    // 点对焦标记：记录下来后 1.5 秒自动消失
+    val focusMark by vm.focusMark.collectAsState()
+    var focusMarkAt by remember { mutableStateOf<com.sonnyapp.FocusMark?>(null) }
+    LaunchedEffect(focusMark) {
+        val m = focusMark
+        if (m != null) {
+            focusMarkAt = m
+            delay(1500)
+            focusMarkAt = null
+        }
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val viewW = maxWidth
@@ -266,17 +279,35 @@ private fun LiveviewScreen(vm: CameraViewModel) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // ---------- 手势层：点一下切换控件 / 双击复位变焦 / 双指捏合变焦 ----------
+        // ---------- 手势层 ----------
         //
-        // 两个 pointerInput 分工：tap 检测在外层，transform 在内层。
-        // 内层先拿到事件，一旦开始移动就 consume —— 外层的手势因此被取消，
-        // 不会出现"捏合变焦结束后顺手把控件也切了"。
+        // 分工：
+        //   单指点击 -> 常态下切换控件显隐；开了「点对焦」则把坐标送给相机
+        //   双击     -> 复位数码变焦
+        //   双指     -> 捏合变焦 / 拖动平移
+        //
+        // 两个 pointerInput：tap 在外，transform 在内。内层先拿事件，一旦移动就
+        // consume，于是捏合结束不会顺手把控件也切了。
         Box(
             Modifier.fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(tapFocusMode) {
                     detectTapGestures(
-                        onTap = {
-                            showExtras = !showExtras
+                        onTap = { pos ->
+                            if (tapFocusMode) {
+                                val s = vm.stats.value
+                                val l = size.width * s.imgLeft
+                                val t = size.height * s.imgTop
+                                val w = (size.width * s.imgRight) - l
+                                val h = (size.height * s.imgBottom) - t
+                                if (w > 1f && h > 1f) {
+                                    vm.tapToFocus(
+                                        ((pos.x - l) / w).coerceIn(0f, 1f),
+                                        ((pos.y - t) / h).coerceIn(0f, 1f),
+                                    )
+                                }
+                            } else {
+                                showExtras = !showExtras
+                            }
                             tick++
                         },
                         onDoubleTap = {
@@ -299,7 +330,16 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                 }
         )
 
-        // ---------- 构图网格：跟着画面矩形走，不侵入黑边 ----------
+        // ---------- 遮幅（最底层，压在画面上但盖住其它叠层的下方） ----------
+        MaskOverlay(
+            mode = assist.mask,
+            imgLeft = stats.imgLeft,
+            imgTop = stats.imgTop,
+            imgRight = stats.imgRight,
+            imgBottom = stats.imgBottom,
+        )
+
+        // ---------- 构图网格 ----------
         GridOverlay(
             mode = assist.grid,
             imgLeft = stats.imgLeft,
@@ -308,16 +348,58 @@ private fun LiveviewScreen(vm: CameraViewModel) {
             imgBottom = stats.imgBottom,
         )
 
-        // ---------- 直方图 ----------
-        if (assist.histogram && stats.histogram.isNotEmpty()) {
-            HistogramOverlay(
-                bins = stats.histogram,
-                peak = stats.histPeak,
-                modifier = Modifier.align(Alignment.TopEnd)
-                    // 面板打开时让开面板，否则会被压在下面
-                    .padding(top = if (assistOpen) 208.dp else 56.dp, end = 12.dp)
-                    .size(width = 92.dp, height = 54.dp),
+        // ---------- 安全框 ----------
+        GuideOverlay(
+            mode = assist.guide,
+            imgLeft = stats.imgLeft,
+            imgTop = stats.imgTop,
+            imgRight = stats.imgRight,
+            imgBottom = stats.imgBottom,
+        )
+
+        // ---------- 点对焦标记 ----------
+        val fm = focusMarkAt
+        if (fm != null) {
+            FocusMarkOverlay(
+                x = fm.x, y = fm.y,
+                imgLeft = stats.imgLeft, imgTop = stats.imgTop,
+                imgRight = stats.imgRight, imgBottom = stats.imgBottom,
             )
+        }
+
+        // ---------- 直方图 / 波形：面板打开时先藏起来，否则会被压成一团 ----------
+        if (!assistOpen) {
+            if (assist.histogram && stats.histogram.isNotEmpty()) {
+                HistogramOverlay(
+                    bins = stats.histogram,
+                    peak = stats.histPeak,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .padding(top = 56.dp, end = 12.dp)
+                        .size(width = 92.dp, height = 54.dp),
+                )
+            }
+            if (assist.rgbHistogram && stats.rgbHistogram.isNotEmpty()) {
+                RgbHistogramOverlay(
+                    bins = stats.rgbHistogram,
+                    peak = stats.rgbPeak,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .padding(top = if (assist.histogram) 116.dp else 56.dp, end = 12.dp)
+                        .size(width = 104.dp, height = 62.dp),
+                )
+            }
+            if (assist.meter != MeterMode.OFF && stats.waveform.isNotEmpty()) {
+                WaveformOverlay(
+                    density = stats.waveform,
+                    peaks = stats.wavePeaks,
+                    mode = assist.meter,
+                    modifier = Modifier.align(Alignment.TopStart)
+                        .padding(top = 96.dp, start = 12.dp)
+                        .size(
+                            width = if (assist.meter == MeterMode.PARADE) 216.dp else 180.dp,
+                            height = 92.dp,
+                        ),
+                )
+            }
         }
 
         // ---------- 监看辅助面板 ----------
@@ -327,10 +409,34 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                 onGrid = { vm.cycleGrid() },
                 onPeaking = { vm.cyclePeaking() },
                 onPeakColor = { vm.setPeakColor(it) },
+                onMask = { vm.cycleMask() },
+                onGuide = { vm.cycleGuide() },
+                onColorMode = { vm.cycleColorMode() },
+                onFlipH = { vm.toggleFlipH() },
+                onFlipV = { vm.toggleFlipV() },
+                onMeter = { vm.cycleMeter() },
                 onHistogram = { vm.toggleHistogram() },
+                onRgbHistogram = { vm.toggleRgbHistogram() },
                 onResetZoom = { vm.resetZoom() },
                 onCapture = { vm.captureLiveview() },
                 onClose = { assistOpen = false },
+            )
+        }
+
+        // ---------- 取景仪表盘 ----------
+        if (meterOpen) {
+            MeterPanel(stats = stats) { meterOpen = false }
+        }
+
+        // ---------- 参数盘 ----------
+        if (paramOpen) {
+            ParamPanel(
+                info = camInfo,
+                onIso = { vm.stepIso() },
+                onShutter = { vm.stepShutter() },
+                onAperture = { vm.stepAperture() },
+                onFocusMode = { vm.cycleFocusMode() },
+                onClose = { paramOpen = false },
             )
         }
 
@@ -397,6 +503,7 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                 }
                 if (camInfo.hasInfo) {
                     // 允许两行：宁可占一点高度，也不要丢掉信息（"Man…" 就是这么来的）
+                    // 点一下展开参数盘：小字看不清，也不方便逐项看候选值
                     Text(
                         camInfo.summary(),
                         color = TextHi,
@@ -405,6 +512,10 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = TextStyle(shadow = HUD_SHADOW),
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { paramOpen = !paramOpen; tick++ },
                     )
                 } else if (!showExtras) {
                     // 相机参数还没读到时不至于顶部全空
@@ -414,6 +525,39 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                // 存储卡 / 电量：读不到就不占位
+                val line = statusLine(stats.storage, stats.battery)
+                if (line.isNotEmpty()) {
+                    Text(
+                        line,
+                        color = TextMid,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        style = TextStyle(shadow = HUD_SHADOW),
+                    )
+                }
+
+                if (intervalOn) {
+                    Text(
+                        "间隔拍摄中 · 已拍 " + intervalShots + " 张 · 每 " + vm.intervalSecs + " 秒",
+                        color = Accent,
+                        fontSize = 10.sp,
+                        style = TextStyle(shadow = HUD_SHADOW),
+                    )
+                }
+
+                if (showExtras && camInfo.lastAction.isNotEmpty()) {
+                    Text(
+                        camInfo.lastAction,
+                        color = TextMid,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(shadow = HUD_SHADOW),
                     )
                 }
                 if (showExtras && camInfo.evWriteFailed) {
@@ -435,12 +579,10 @@ private fun LiveviewScreen(vm: CameraViewModel) {
             }
         }
 
-        // ---------- 左缘：显示模式 / 锐化 / 定时 ----------
+        // ---------- 左缘：显示模式 / 锐化 / 定时 / 间隔 / 仪表 ----------
         // 刻意放左缘而不是右上：右侧要让给曝光补偿滑杆，
         // 两者同时靠右在横屏下会重叠 56dp。
         if (!isPortrait) {
-            // start 从 12dp 收到 6dp，配合下面的小字号 —— 
-            // 横屏「适应」时左侧黑区约 128dp，胶囊右缘会贴近画面边缘
             Box(Modifier.align(Alignment.CenterStart).safeDrawingPadding().padding(start = 6.dp)) {
                 ControlChips(
                     scaleMode = scaleMode,
@@ -449,10 +591,18 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                     selfTimer = camInfo.selfTimer,
                     vertical = true,
                     assistActive = assist.anyActive || assistOpen,
+                    meterOpen = meterOpen,
+                    intervalOn = intervalOn,
+                    intervalSecs = intervalSecs,
+                    colorMode = assist.colorMode,
                     onAssist = { assistOpen = !assistOpen },
+                    onMeter = { meterOpen = !meterOpen },
                     onScale = { vm.cycleScaleMode(); tick++ },
                     onSelfTimer = { vm.cycleSelfTimer(); tick++ },
                     onSharpen = { vm.cycleSharpen(); tick++ },
+                    onInterval = { vm.toggleInterval(); tick++ },
+                    onIntervalLong = { vm.cycleIntervalSeconds() },
+                    onColorMode = { vm.cycleColorMode(); tick++ },
                 )
             }
         }
@@ -471,9 +621,6 @@ private fun LiveviewScreen(vm: CameraViewModel) {
             val sliderH = minOf(SLIDER_BOX_H, viewH * 0.55f)
 
             // 横向位置：**优先放进画面右侧的黑区**，黑区不够宽才贴画面右缘叠加。
-            //
-            // 「适应」横屏时画面右侧有约 385px 黑区（2400 宽、画面 1630），
-            // 放那里不挡画面；竖屏时画面占满宽度，黑区为 0，就只能贴右缘。
             val spaceRight = viewW - rightX
             val sliderX = if (spaceRight >= SLIDER_BOX_W) {
                 rightX + (spaceRight - SLIDER_BOX_W) / 2      // 居中于黑区
@@ -546,10 +693,18 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                             selfTimer = camInfo.selfTimer,
                             vertical = false,
                             assistActive = assist.anyActive || assistOpen,
+                            meterOpen = meterOpen,
+                            intervalOn = intervalOn,
+                            intervalSecs = intervalSecs,
+                            colorMode = assist.colorMode,
                             onAssist = { assistOpen = !assistOpen },
+                            onMeter = { meterOpen = !meterOpen },
                             onScale = { vm.cycleScaleMode(); tick++ },
                             onSelfTimer = { vm.cycleSelfTimer(); tick++ },
                             onSharpen = { vm.cycleSharpen(); tick++ },
+                            onInterval = { vm.toggleInterval(); tick++ },
+                            onIntervalLong = { vm.cycleIntervalSeconds() },
+                            onColorMode = { vm.cycleColorMode(); tick++ },
                         )
                     }
                 }
@@ -604,9 +759,48 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                         }
                     }
 
-                    // 中：快门 —— 绝对居中，与左右内容宽度无关
-                    Box(Modifier.align(Alignment.Center)) {
-                        ShutterButton(enabled = !busy) { vm.takePicture(); tick++ }
+                    // 中：快门簇 —— 绝对居中，与左右内容宽度无关
+                    Box(
+                        Modifier.align(Alignment.Center).width(SHUTTER_CLUSTER_W),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // 左：对焦键。相机支持半按就做"锁定/松开"，否则做"点对焦"。
+                        when {
+                            camInfo.canHalfPress -> {
+                                FocusKey(
+                                    label = "AF",
+                                    active = halfPressed,
+                                    modifier = Modifier.align(Alignment.CenterStart),
+                                ) { vm.toggleHalfPress(); tick++ }
+                            }
+                            camInfo.canTouchAf -> {
+                                FocusKey(
+                                    label = if (tapFocusMode) "点焦" else "点焦",
+                                    active = tapFocusMode,
+                                    modifier = Modifier.align(Alignment.CenterStart),
+                                ) {
+                                    tapFocusMode = !tapFocusMode
+                                    vm.showToast(
+                                        if (tapFocusMode) "点画面任意位置对焦" else "已退出点对焦"
+                                    )
+                                    tick++
+                                }
+                            }
+                        }
+
+                        ShutterButton(enabled = !shooting) { vm.takePicture(); tick++ }
+
+                        // 右：手动对焦步进。相机不支持就不出现。
+                        if (camInfo.canFocusStep) {
+                            Column(
+                                Modifier.align(Alignment.CenterEnd),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FocusKey(label = "＋", active = false, size = 40) { vm.focusStep(true) }
+                                FocusKey(label = "－", active = false, size = 40) { vm.focusStep(false) }
+                            }
+                        }
                     }
 
                     // 右：ContentEnd（自己吃左右安全区）
@@ -617,6 +811,13 @@ private fun LiveviewScreen(vm: CameraViewModel) {
                     ) {
                         if (showExtras) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                IconButtonBox("探针") {
+                                    vm.probeCapabilities {
+                                        probe = it
+                                        probeOpen = true
+                                    }
+                                    tick++
+                                }
                                 IconButtonBox("日志") {
                                     diag = vm.buildDiag()
                                     logOpen = true
@@ -634,12 +835,17 @@ private fun LiveviewScreen(vm: CameraViewModel) {
             LogPanel(diag) { logOpen = false }
         }
 
+        // ---------- 能力探针 ----------
+        if (probeOpen) {
+            LogPanel(probe) { probeOpen = false }
+        }
+
         // ---------- 全屏看图 ----------
         val pp = photo
         if (photoOpen && pp != null) {
             Box(
                 Modifier.fillMaxSize().background(Color.Black).clickable(
-                    interactionSource = remember { MutableInteractionSource() },
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                     indication = null,
                 ) { photoOpen = false }
             ) {
@@ -678,13 +884,14 @@ private fun LiveviewScreen(vm: CameraViewModel) {
 // =====================================================================
 
 /**
- * 三个显示类开关。横屏竖屏共用，只是排布方向不同。
+ * 显示类开关。横屏竖屏共用，只是排布方向不同。
  *
  * 文案说明：
  *  - 「预览锐化」明确是**手机取景预览**的锐化，**不影响相机存到卡上的照片**
  *    （相机给的是 640x424 的低码率 JPEG，放大 3.75 倍会糊，锐化只是为了看着清楚些）
  *  - 「适应 / 铺满」是画面怎么填屏幕，同样只影响预览
  *  - 「定时」才是真正写到相机上的参数
+ *  - 「间隔」是 App 侧自己定时按快门
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -695,56 +902,78 @@ private fun ControlChips(
     selfTimer: Int,
     vertical: Boolean,
     assistActive: Boolean,
+    meterOpen: Boolean,
+    intervalOn: Boolean,
+    intervalSecs: Int,
+    colorMode: ColorMode,
     onAssist: () -> Unit,
+    onMeter: () -> Unit,
     onScale: () -> Unit,
     onSelfTimer: () -> Unit,
     onSharpen: () -> Unit,
+    onInterval: () -> Unit,
+    onIntervalLong: () -> Unit,
+    onColorMode: () -> Unit,
 ) {
     val scaleLabel = if (scaleMode == LiveviewScaleMode.FIT) "适应" else "铺满"
     val sharpenLabel = when (sharpen) {
-        SharpenLevel.OFF -> "预览锐化 关"
-        SharpenLevel.WEAK -> "预览锐化 弱"
-        SharpenLevel.STRONG -> "预览锐化 强"
+        SharpenLevel.OFF -> "锐化 关"
+        SharpenLevel.WEAK -> "锐化 弱"
+        SharpenLevel.STRONG -> "锐化 强"
     }
     val timerLabel = "定时 " + selfTimer + "s"
     val assistLabel = if (assistActive) "辅助 ●" else "辅助"
+    val meterLabel = if (meterOpen) "仪表 ●" else "仪表"
+    val intervalLabel = if (intervalOn) "间隔 " + intervalSecs + "s ●" else "间隔 " + intervalSecs + "s"
+    // 只有非原始显示才高亮：常态下"原始"两个字不值得占一块颜色
+    val colorLabel = if (colorMode == ColorMode.NORMAL) "显示" else colorMode.label
+
+    val items: @Composable () -> Unit = {
+        Chip(text = assistLabel, active = assistActive, onClick = onAssist)
+        Chip(text = meterLabel, active = meterOpen, onClick = onMeter)
+        Chip(text = scaleLabel, onClick = onScale)
+        if (canSelfTimer) Chip(text = timerLabel, active = selfTimer > 0, onClick = onSelfTimer)
+        // 长按改间隔秒数，点一下开始/停止 —— 一个胶囊放两个动作，省一块地方
+        Chip(text = intervalLabel, active = intervalOn, onClick = onInterval, onLongClick = onIntervalLong)
+        Chip(text = sharpenLabel, onClick = onSharpen)
+        Chip(text = colorLabel, active = colorMode != ColorMode.NORMAL, onClick = onColorMode)
+    }
 
     if (vertical) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Chip(text = assistLabel, active = assistActive, onClick = onAssist)
-            Chip(text = scaleLabel, onClick = onScale)
-            if (canSelfTimer) Chip(text = timerLabel, active = selfTimer > 0, onClick = onSelfTimer)
-            Chip(text = sharpenLabel, onClick = onSharpen)
-        }
+        // 竖排在左缘：给个高度上限，7 颗胶囊在小屏横屏下才不至于顶出上下安全区
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxHeight(0.62f),
+        ) { items() }
     } else {
-        // FlowRow：窄屏（360dp 以下）放不下四个胶囊时自动换到第二行，
-        // 而不是溢出到屏幕外。Row 做不到这件事。
+        // FlowRow：窄屏（360dp 以下）放不下时自动换行，而不是溢出到屏幕外。
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
-        ) {
-            Chip(text = assistLabel, active = assistActive, onClick = onAssist)
-            Chip(text = scaleLabel, onClick = onScale)
-            if (canSelfTimer) {
-                Chip(text = timerLabel, active = selfTimer > 0, onClick = onSelfTimer)
-            }
-            Chip(text = sharpenLabel, onClick = onSharpen)
-        }
+        ) { items() }
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun Chip(text: String, active: Boolean = false, onClick: () -> Unit) {
+private fun Chip(
+    text: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+) {
     Box(
         Modifier.clip(RoundedCornerShape(50))
             .background(if (active) Accent else Color(0xCC1E1E22))
             .border(1.dp, if (active) Accent else Ink3, RoundedCornerShape(50))
-            .clickable(
+            .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-            ) { onClick() }
+                onLongClick = onLongClick,
+                onClick = onClick,
+            )
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Text(text, color = if (active) Color.White else TextMid, fontSize = 10.sp)
@@ -823,33 +1052,55 @@ private fun VerticalEvSlider(
 }
 
 @Composable
-private fun SmallButton(label: String, enabled: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier.clip(RoundedCornerShape(10.dp))
-            .background(if (enabled) Color(0x33FFFFFF) else Color(0x14FFFFFF))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                enabled = enabled,
-            ) { onClick() }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-    ) {
-        Text(label, color = if (enabled) TextHi else TextLo, fontSize = 11.sp)
-    }
-}
-
-@Composable
 private fun IconButtonBox(label: String, onClick: () -> Unit) {
     Box(
         Modifier.size(52.dp).clip(CircleShape)
             .background(Color(0x33FFFFFF))
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                 indication = null,
             ) { onClick() },
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = TextHi, fontSize = 12.sp)
+    }
+}
+
+/**
+ * 对焦键。
+ *
+ * 视觉上刻意与快门区分：快门是"白环 + 白实心圆"，对焦键是"细描边胶囊"。
+ * 两者长得像的话，用户半按对焦时手会往快门那边偏 —— 这是真机上的常见误触。
+ */
+@Composable
+private fun FocusKey(
+    label: String,
+    active: Boolean,
+    size: Int = 54,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    Box(
+        modifier.size(size.dp).clip(CircleShape)
+            .background(if (active) Accent else Color(0x4D000000))
+            .border(1.5.dp, if (active) Accent else Color(0x99FFFFFF), CircleShape)
+            .clickable(
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+            ) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (active) Color.White else TextHi,
+            fontSize = if (size < 46) 13.sp else 12.sp,
+            fontWeight = FontWeight.Medium,
+            style = TextStyle(shadow = HUD_SHADOW),
+        )
     }
 }
 
