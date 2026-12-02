@@ -118,6 +118,31 @@ class LiveviewRenderer {
     private var glView: GLSurfaceView? = null
     private val gl = GlCore()
 
+    /**
+     * 连续多少次「把任务投给 GL 线程却没等到回应」就认定 GL 线程停摆。
+     *
+     * 为什么需要这个：GLSurfaceView 在窗口不可见时会把 GL 线程整个暂停，
+     * 但 Renderer **拿不到** onSurfaceDestroyed 这种回调，`hasSurface`
+     * 还是 true。这时 queueEvent 投进去的活永远不会执行，
+     * 取景线程每帧都要在 latch 上干等 [DRAW_WAIT_MS] ——
+     * 表现为「取景卡住，而且 CPU 在空转、帧率掉到 1.x」。
+     * 连续几次等不到就直接短路，不再白等，把判断权交给上层的停滞看门狗。
+     */
+    @Volatile
+    private var uploadStalls = 0
+
+    @Volatile
+    private var glStalled = false
+
+    /**
+     * GL 线程是否已停摆。
+     *
+     * 对外暴露的原因：取景"还在解码但画不出来"和"相机不推流"是两种完全不同的
+     * 故障，上层的停滞看门狗必须能区分 —— 前者重启取景流毫无意义，
+     * 只会让相机被反复 startLiveview 折腾。
+     */
+    val stalled: Boolean get() = glStalled
+
     fun diagnostics(): String {
         val sb = StringBuilder()
         sb.append("附加 SurfaceView: ").append(glView != null).append('\n')
@@ -128,6 +153,7 @@ class LiveviewRenderer {
             .append("  flipH=").append(flipH).append("  flipV=").append(flipV).append('\n')
         sb.append("已绘制 ").append(framesDrawn).append(" 帧，跳过 ")
             .append(framesSkipped).append(" 帧，上次绘制 ").append(lastDrawMs).append(" ms\n")
+        if (glStalled) sb.append("GL 线程停摆：是（窗口不可见或表面被收回）\n")
         sb.append(gl.selfCheck())
         return sb.toString()
     }
@@ -173,6 +199,12 @@ class LiveviewRenderer {
             framesSkipped++
             return false
         }
+        // GL 线程已停摆（窗口不可见/表面被收）：不再投递、不再等待。
+        // 恢复由 onSurfaceCreated 负责把 glStalled 清掉。
+        if (glStalled || !gl.hasSurface) {
+            framesSkipped++
+            return false
+        }
         val t0 = System.currentTimeMillis()
         val latch = CountDownLatch(1)
         var ok = false
@@ -186,14 +218,19 @@ class LiveviewRenderer {
             }
         }
         try {
-            latch.await(600, TimeUnit.MILLISECONDS)
+            latch.await(DRAW_WAIT_MS, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
         if (!ok) {
             framesSkipped++
+            if (++uploadStalls >= MAX_UPLOAD_STALLS && !glStalled) {
+                glStalled = true
+                Log.w(TAG, "GL 线程疑似停摆（连续 " + uploadStalls + " 帧无回应），暂停投递")
+            }
             return false
         }
+        uploadStalls = 0
         v.requestRender()
         lastDrawMs = System.currentTimeMillis() - t0
         framesDrawn++
@@ -280,6 +317,9 @@ class LiveviewRenderer {
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
             GLES20.glDisable(GLES20.GL_BLEND)
             hasSurface = true
+            // 表面（重新）建好了：解除停摆标记，让取景线程重新开始投递
+            glStalled = false
+            uploadStalls = 0
             diag = "着色器编译成功"
             Log.i(TAG, "GL surface created")
         }
@@ -365,6 +405,8 @@ class LiveviewRenderer {
 
         fun release() {
             hasSurface = false
+            glStalled = true
+            uploadStalls = 0
             mainProg?.delete()
             mainProg = null
             if (texId != 0) {
@@ -512,6 +554,19 @@ class LiveviewRenderer {
 
         /** 变焦上限。再往上 640x424 的源已经没有信息量，纯粹是马赛克。 */
         private const val MAX_ZOOM = 6f
+
+        /**
+         * 等 GL 线程完成纹理上传的上限。
+         *
+         * 取景 17fps（每帧 59 ms），一次 texSubImage2D 通常 2~6 ms。
+         * 给 220 ms 已经很宽松 —— 真在这上面等满，就说明 GL 线程不是慢，
+         * 而是根本没在跑。不让它等 600 ms，是因为取景线程被拖住的时候
+         * 读 socket 也会停，相机的数据会在内核缓冲里堆积直到丢帧。
+         */
+        private const val DRAW_WAIT_MS = 220L
+
+        /** 连续这么多次没等回上传结果，就认定 GL 线程停摆 */
+        private const val MAX_UPLOAD_STALLS = 4
 
         private const val VERTEX_SHADER = """
 attribute vec2 aPos;

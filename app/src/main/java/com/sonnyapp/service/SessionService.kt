@@ -58,8 +58,32 @@ class SessionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, buildNotification())
-        return START_STICKY
+        // startForeground 在 Android 12+ 可能抛 ForegroundServiceStartNotAllowedException，
+        // Android 14+ 类型声明不对会抛 SecurityException。这些都必须在这里吞掉：
+        // 保活只是「体验优化」，绝不能因为它让整个 App 在连接相机的那一刻崩掉。
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (e: Exception) {
+            Log.w(TAG, "无法进入前台，保活放弃: " + e.message)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // 故意用 NOT_STICKY：取景流跑在本进程里，进程没了取景也就没了。
+        // 用 STICKY 的话系统会把服务拉起来，但它此时什么也保不住 ——
+        // 只会留下一条「遥控监看中」的假通知和一个常驻 Wi-Fi 锁，
+        // 用户以为还在连着，实际早就断了。宁可老实消失。
+        return START_NOT_STICKY
+    }
+
+    /**
+     * 用户从最近任务里划掉 App。
+     *
+     * 划掉就等于「我不看了」—— 立刻停止，收起通知、放开 Wi-Fi 锁。
+     * 不这么做的话通知会一直挂着，用户点「停止」之前 Wi-Fi 都进不了省电。
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

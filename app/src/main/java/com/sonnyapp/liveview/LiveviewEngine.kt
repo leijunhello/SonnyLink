@@ -15,7 +15,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
 import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -180,10 +179,9 @@ class LiveviewEngine(
         private set
 
     private var histTick = 0
+    private var meterTick = 0
     private val binsScratch = IntArray(256)
-    private val rgbR = IntArray(256)
-    private val rgbG = IntArray(256)
-    private val rgbB = IntArray(256)
+    private val rgbScratch = IntArray(768)
 
     /**
      * 波形双缓冲。
@@ -193,7 +191,10 @@ class LiveviewEngine(
      * 双缓冲保证 UI 手里的引用永远是一份**已经写完**的完整快照，
      * 下一次更新写另一块 —— 零分配、零撕裂。
      */
-    private val waveBufs = arrayOf(IntArray(3 * WAVE_N), IntArray(3 * WAVE_N))
+    private val waveBufs = arrayOf(
+        IntArray(FrameAnalyzer.WAVE_TOTAL),
+        IntArray(FrameAnalyzer.WAVE_TOTAL),
+    )
     private var waveIdx = 0
 
     /**
@@ -215,12 +216,36 @@ class LiveviewEngine(
     private val trials = CopyOnWriteArrayList<FramingAttempt>()
 
     fun start(scope: CoroutineScope, url: String) {
+        stopping = false
         job = scope.launch(Dispatchers.IO) { pipeline(url) }
     }
 
+    /**
+     * 正在使用的取景流。
+     *
+     * 为什么要在 stop() 里主动关它：`job.cancel()` 对**阻塞中的 socket read 无效** ——
+     * 协程取消标志只在下一个挂起点生效，而 read 可能还要等满 READ_TIMEOUT_MS（4 秒）。
+     * 上层重连时是「先 stop 旧的再开新的」，旧连接如果还占着相机那条取景端点，
+     * 新连接就会被相机拒绝或者两个人抢同一路流。主动关 socket 能立刻解除阻塞。
+     */
+    @Volatile
+    private var activeStream: NetHttp.Stream? = null
+
+    /** 是否是我们主动停的。主动关闭 socket 会让 read 抛异常，那是预期行为，不该记成故障。 */
+    @Volatile
+    private var stopping: Boolean = false
+
     fun stop() {
+        stopping = true
         job?.cancel()
         job = null
+        // 先关流解除阻塞读，再收尾
+        try {
+            activeStream?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "close stream failed: " + e.message)
+        }
+        activeStream = null
         running = false
         fps = 0f
     }
@@ -340,11 +365,23 @@ class LiveviewEngine(
             lastError = failureReason
             return
         }
+        activeStream = stream
 
         val headers = stream.responseHeaders
         httpStatusLine = NetHttp.statusLine(headers)
         httpHeaders = headers.replace("\r\n", " | ").trim()
         val headerChunked = NetHttp.isChunked(headers)
+
+        // 非 200 说明相机直接拒绝了取景请求（常见于「相机还停在 USB/播放模式」）。
+        // 这时候 body 里是错误页而不是 JPEG，继续猜分帧只会得到一堆看不懂的字节统计。
+        val notOk = httpStatusLine.startsWith("HTTP/") && !httpStatusLine.contains(" 200")
+        if (notOk) {
+            failureReason = "取景请求被拒绝：" + httpStatusLine.trim()
+            lastError = failureReason
+            activeStream = null
+            stream.close()
+            return
+        }
 
         val order = ArrayList<LiveviewFraming>(3)
         if (headerChunked) {
@@ -359,7 +396,12 @@ class LiveviewEngine(
         var active = Parser(order[0])
         adoptedFraming = order[0]
 
-        val retention = ByteArrayOutputStream(RETENTION_MAX)
+        // 分帧判定用的字节缓存：定长数组 + 写入计数。
+        // 早期用 ByteArrayOutputStream(RETENTION_MAX)：它预分配 512 KB，判定时
+        // toByteArray() 再复制一份 512 KB，判定完这块内存还挂在作用域里等整个
+        // 流水线结束。现在判定一结束就把引用置 null，GC 立刻能回收。
+        var retention: ByteArray? = ByteArray(RETENTION_MAX)
+        var retained = 0
         var needTrial = true
         var resolved = false
 
@@ -412,7 +454,7 @@ class LiveviewEngine(
                 // 每 3 帧算一次，CPU 占用不到 1%。
                 if (assistHistogram || assistRgbHistogram || assistMeter != MeterMode.OFF) {
                     histTick++
-                    if (histTick % HIST_EVERY == 0) runAnalysis(bmp, assistMeter)
+                    if (histTick % HIST_EVERY == 0) runAnalysis(bmp)
                 }
 
                 // 截图：把这一帧的 JPEG 字节整块拷出去，随后立即撤销订阅，
@@ -445,18 +487,22 @@ class LiveviewEngine(
                     }
                     continue
                 } catch (e: Exception) {
-                    failureReason = "读取中断：" + e.message
+                    // 主动 stop() 关闭 socket 时 read 必然抛异常，那是预期的，不记故障
+                    if (!stopping) failureReason = "读取中断：" + e.message
                     break
                 }
                 if (n <= 0) {
-                    failureReason = "取景流结束"
+                    if (!stopping) failureReason = "取景流结束"
                     break
                 }
 
                 bytesRead += n
                 if (firstBytesHex.isEmpty()) firstBytesHex = toHex(buf, minOf(n, HEX_PREFIX_BYTES))
-                if (needTrial && retention.size() < RETENTION_MAX) {
-                    retention.write(buf, 0, minOf(n, RETENTION_MAX - retention.size()))
+                val ret = retention
+                if (needTrial && ret != null && retained < RETENTION_MAX) {
+                    val c = minOf(n, RETENTION_MAX - retained)
+                    System.arraycopy(buf, 0, ret, retained, c)
+                    retained += c
                 }
 
                 process(active.feed(buf, 0, n))
@@ -468,13 +514,16 @@ class LiveviewEngine(
                     trials.add(a)
                     resolved = true
                     needTrial = false
+                    // 判定结束，立刻释放缓存
+                    retention = null
                 } else if (!resolved && needTrial &&
                     (bytesRead >= PROBE_BYTES || SystemClock.elapsedRealtime() - t0 >= PROBE_MS)
                 ) {
-                    val prefix = retention.toByteArray()
+                    val prefix = retention?.copyOf(retained) ?: ByteArray(0)
                     val best = resolveFraming(prefix, order)
                     resolved = true
                     needTrial = false
+                    retention = null
                     if (best != null) {
                         active = Parser(best)
                         adoptedFraming = best
@@ -488,6 +537,7 @@ class LiveviewEngine(
             }
         } finally {
             running = false
+            activeStream = null
             stream.close()
             Log.i(TAG, "liveview pipeline stop (frames=" + produced + ", bytes=" + bytesRead + ")")
         }
@@ -496,67 +546,48 @@ class LiveviewEngine(
     /**
      * 统计一帧。只在取景线程调用。
      *
-     * 把亮度直方图、RGB 直方图、波形放在同一个入口里，是为了让"需不需要算"
-     * 的判定只有一个地方 —— 分散在三个 if 里，迟早出现某一项忘了加条件，
-     * 于是用户明明关掉了示波器，CPU 还在每帧扫全图。
+     * 所有指标**共用一次 getPixels 和一次像素遍历**。
+     * 早期每个指标各自遍历一遍，三样全开时每帧要拷贝 5 遍全图（约 5 MB），
+     * 取景线程本来只有 17fps 的余量，这一下就把余量吃光了。
+     *
+     * 波形另有一层降频：它比直方图重得多，而人眼对波形刷新率的感知在 3Hz 左右。
      */
-    private fun runAnalysis(bmp: Bitmap, meter: MeterMode) {
+    private fun runAnalysis(bmp: Bitmap) {
+        val wantHist = assistHistogram || assistRgbHistogram
+        val meterOn = assistMeter != MeterMode.OFF
+        if (!wantHist && !meterOn) return
+
+        meterTick++
+        val doMeter = meterOn && (meterTick % METER_EVERY == 0)
+        if (!wantHist && !doMeter) return
+
+        // 只在真要写波形时才换缓冲，否则 UI 拿到的引用会被无谓地切来切去
+        if (doMeter) waveIdx = 1 - waveIdx
+        val waveBuf = if (doMeter) waveBufs[waveIdx] else null
+        val peaks = if (doMeter) IntArray(3) else null
+
+        FrameAnalyzer.analyze(
+            bmp = bmp,
+            lumaOut = if (assistHistogram) binsScratch else null,
+            rgbOut = if (assistRgbHistogram) rgbScratch else null,
+            waveOut = waveBuf,
+            meter = if (doMeter) assistMeter else MeterMode.OFF,
+            peaksOut = peaks,
+        )
+
         if (assistHistogram) {
-            FrameAnalyzer.lumaHistogram(bmp, binsScratch)
+            // 必须复制：binsScratch 下一帧就被覆盖，直接把引用发出去会读到半新半旧的数据
             histogram = binsScratch.copyOf()
             histogramPeak = FrameAnalyzer.peak(binsScratch)
         }
-
         if (assistRgbHistogram) {
-            FrameAnalyzer.rgbHistogram(bmp, rgbR, rgbG, rgbB)
-            val out = IntArray(768)
-            System.arraycopy(rgbR, 0, out, 0, 256)
-            System.arraycopy(rgbG, 0, out, 256, 256)
-            System.arraycopy(rgbB, 0, out, 512, 256)
-            rgbHistogram = out
-            var m = 0
-            for (v in out) if (v > m) m = v
-            rgbPeak = m
+            rgbHistogram = rgbScratch.copyOf()
+            rgbPeak = FrameAnalyzer.peak(rgbScratch)
         }
-
-        if (meter == MeterMode.OFF) return
-
-        // 切到另一块缓冲写，写完再换引用 —— UI 永远读到完整的一帧
-        waveIdx = 1 - waveIdx
-        val buf = waveBufs[waveIdx]
-        val peaks = IntArray(3)
-        when (meter) {
-            MeterMode.WAVEFORM -> {
-                FrameAnalyzer.waveform(bmp, buf, 0, -1)
-                // 只统计第 0 段：另外两段里是上一次 PARADE 留下的旧数据，
-                // 拿整块数组求峰值会把归一化算小，波形看起来一直是压平的。
-                var m = 0
-                for (i in 0 until WAVE_N) {
-                    val v = buf[i]
-                    if (v > m) m = v
-                }
-                peaks[0] = m
-            }
-
-            MeterMode.PARADE -> {
-                FrameAnalyzer.waveform(bmp, buf, 0, 0)
-                FrameAnalyzer.waveform(bmp, buf, WAVE_N, 1)
-                FrameAnalyzer.waveform(bmp, buf, WAVE_N * 2, 2)
-                for (c in 0 until 3) {
-                    var m = 0
-                    val base = c * WAVE_N
-                    for (i in 0 until WAVE_N) {
-                        val v = buf[base + i]
-                        if (v > m) m = v
-                    }
-                    peaks[c] = m
-                }
-            }
-
-            MeterMode.OFF -> Unit
+        if (doMeter && waveBuf != null && peaks != null) {
+            wavePeaks = peaks
+            waveform = waveBuf
         }
-        wavePeaks = peaks
-        waveform = buf
     }
 
     /** 对同一段缓存字节依次试解析全部形态，返回第一个能出帧的。 */    private fun resolveFraming(prefix: ByteArray, order: List<LiveviewFraming>): LiveviewFraming? {
@@ -709,8 +740,8 @@ class LiveviewEngine(
         /** 每几帧统计一次直方图 */
         private const val HIST_EVERY = 3
 
-        /** 一段波形的 int 数量 */
-        private const val WAVE_N = FrameAnalyzer.WAVE_COLS * FrameAnalyzer.WAVE_ROWS
+        /** 波形在 HIST_EVERY 的基础上再降一次频：每 2 次统计出一次波形（≈6 帧 ≈ 2.5Hz） */
+        private const val METER_EVERY = 2
 
         private val EMPTY_BINS = IntArray(0)
         private val EMPTY_WAVE = IntArray(0)

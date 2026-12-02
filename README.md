@@ -1,9 +1,10 @@
 # SonnyLink
 
-> **这是 [XiaoQAQ10086/SonnyLink](https://github.com/XiaoQAQ10086/SonnyLink) 的派生版本（1.3.0 改版）。**
+> **这是 [XiaoQAQ10086/SonnyLink](https://github.com/XiaoQAQ10086/SonnyLink) 的派生版本（1.3.1 改版）。**
 > 原作者：[@XiaoQAQ10086](https://github.com/XiaoQAQ10086)，遵循原项目 MIT 协议。
 > 1.2.0 新增监看辅助与 NAS 自动归档，说明见 [CHANGES-1.2.0.md](CHANGES-1.2.0.md)；
-> 1.3.0 新增能力探针、对焦/快门分离、遮幅/安全框/伪彩/波形、参数盘、开屏协议等，见 [CHANGES-1.3.0.md](CHANGES-1.3.0.md)。
+> 1.3.0 新增能力探针、对焦/快门分离、遮幅/安全框/伪彩/波形、参数盘、开屏协议等，见 [CHANGES-1.3.0.md](CHANGES-1.3.0.md)；
+> 1.3.1 是不加功能的稳定性专项（取景管线、拍照、归档、保活四条线），见 [CHANGES-1.3.1.md](CHANGES-1.3.1.md)。
 > 与索尼公司无任何关联，未获授权或认可。
 
 > 用 Android 手机通过 Wi-Fi 遥控老款索尼相机：实时取景 + 遥控拍摄 + 浏览下载卡内照片。

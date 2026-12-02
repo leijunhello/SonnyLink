@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Network
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sonnyapp.camera.CameraRepository
@@ -165,6 +166,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     private var evJob: Job? = null
     private var watchdogJob: Job? = null
     private var intervalJob: Job? = null
+
+    /** 间隔拍摄的轮次号：每开/停一次自增，用来让旧协程认出自己已经过期。 */
+    private var intervalGen = 0
 
     /** 存储卡 / 电量：变化很慢，由状态轮询顺带刷新，取景线程只读。 */
     @Volatile
@@ -629,11 +633,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 // ---- 取景健康检查 ----
                 // 相机热点偶尔会"流还在但不再推帧"：连接没断、也不报错，
                 // 画面就定在最后一帧上。对这种静默停帧只能靠帧计数不涨来发现。
+                //
+                // 但有一类"停帧"不能归咎于相机：窗口不可见（切后台 / 锁屏）时
+                // GL 线程被系统整个暂停，解码还在跑、画面画不出来。
+                // 这时重启取景流毫无意义，只会让相机被反复 startLiveview 折腾。
                 if (e.framesTotal != lastFrames) {
                     lastFrames = e.framesTotal
                     staleTicks = 0
-                } else if (_connected.value) {
+                } else if (_connected.value && !renderer.stalled) {
                     staleTicks++
+                } else {
+                    staleTicks = 0
                 }
                 if (staleTicks >= STALE_TICKS && e.framesTotal > 0) {
                     staleTicks = 0
@@ -1044,9 +1054,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun toggleInterval() {
         if (_intervalRunning.value) {
-            _intervalRunning.value = false
-            _intervalCount.value = 0
-            showToast("间隔拍摄已停止（共 " + intervalShotCount + " 张）")
+            stopInterval(showToast = true)
             return
         }
         val seconds = intervalSeconds
@@ -1054,20 +1062,52 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             showToast("间隔秒数无效")
             return
         }
+        if (!_connected.value) {
+            showToast("未连接相机")
+            return
+        }
         _intervalRunning.value = true
         intervalShotCount = 0
         showToast("间隔拍摄开始：每 " + seconds + " 秒一张")
-        intervalJob = viewModelScope.launch {
-            while (isActive && _intervalRunning.value) {
-                if (!_connected.value) break
-                captureOnce(showPreview = false)
-                intervalShotCount++
-                _intervalCount.value = intervalShotCount
-                delay(seconds * 1000L)
+        // 必须先 cancel 旧的：停掉时旧协程还卡在 delay 里，
+        // 用户立刻再按一下，旧协程醒来发现「正在运行」又接着拍，
+        // 于是两条循环并行 —— 每拍一张实际拍两张，而且越按越多。
+        intervalJob?.cancel()
+        val gen = ++intervalGen
+        val myJob = viewModelScope.launch {
+            try {
+                while (isActive && _intervalRunning.value && gen == intervalGen) {
+                    if (!_connected.value) break
+                    captureOnce(showPreview = false)
+                    intervalShotCount++
+                    _intervalCount.value = intervalShotCount
+                    delay(seconds * 1000L)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "间隔拍摄中断: " + e.message)
+                showToast("间隔拍摄中断：" + (e.message ?: ""))
+            } finally {
+                // 只有自己仍是最新那一轮才收尾，避免把刚启动的新循环状态清掉
+                if (gen == intervalGen) {
+                    _intervalRunning.value = false
+                    _intervalCount.value = 0
+                    intervalJob = null
+                }
             }
-            _intervalRunning.value = false
-            _intervalCount.value = 0
         }
+        intervalJob = myJob
+    }
+
+    /** 停掉间隔拍摄：置标志 + 取消协程（取消是为了不让它卡在 delay 里继续存活）。 */
+    private fun stopInterval(showToast: Boolean) {
+        intervalGen++
+        _intervalRunning.value = false
+        _intervalCount.value = 0
+        intervalJob?.cancel()
+        intervalJob = null
+        if (showToast) showToast("间隔拍摄已停止（共 " + intervalShotCount + " 张）")
     }
 
     fun setIntervalSeconds(v: Int) {
@@ -1165,24 +1205,32 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (showPreview) _status.value = "已拍摄（" + ms + " ms），后台取回预览…"
 
-        val bytes = repo.downloadPostview(url)
-        if (bytes == null) {
-            if (showPreview) showToast("已拍摄，但预览图下载失败")
+        // 预览是「附加品」：它出任何问题都不能让状态栏停在「正在取回预览」。
+        // 之前的写法里，downloadPostview 一旦抛异常（而不是返回 null），
+        // restoreStatus 就永远走不到，用户会一直看到那句提示直到下次操作。
+        try {
+            val bytes = repo.downloadPostview(url)
+            if (bytes == null) {
+                if (showPreview) showToast("已拍摄，但预览图下载失败")
+                return
+            }
+            val bmp = withContext(Dispatchers.IO) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }
+            val info = (bmp?.width ?: 0).toString() + "x" + (bmp?.height ?: 0) + "  " +
+                (bytes.size / 1024) + " KB  " + ms + " ms"
+            if (showPreview) {
+                _photo.value = bmp
+                _photoInfo.value = info
+            }
+            // 存储卡剩余张数会变，拍完主动刷新一次，别让用户等到 16 秒后的轮询
+            lastStorage = repo.storageInfo()
+        } catch (ex: Exception) {
+            Log.w(TAG, "取回预览失败: " + ex.message)
+            if (showPreview) showToast("已拍摄，预览取回异常：" + (ex.message ?: ""))
+        } finally {
             if (_connected.value) restoreStatus()
-            return
         }
-        val bmp = withContext(Dispatchers.IO) {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        }
-        val info = (bmp?.width ?: 0).toString() + "x" + (bmp?.height ?: 0) + "  " +
-            (bytes.size / 1024) + " KB  " + ms + " ms"
-        if (showPreview) {
-            _photo.value = bmp
-            _photoInfo.value = info
-        }
-        // 存储卡剩余张数会变，拍完主动刷新一次，别让用户等到 16 秒后的轮询
-        lastStorage = repo.storageInfo()
-        if (_connected.value) restoreStatus()
     }
 
     /**
@@ -1310,9 +1358,9 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             statusJob?.cancel()
             evJob?.cancel()
             watchdogJob?.cancel()
-            intervalJob?.cancel()
-            _intervalRunning.value = false
-            _intervalCount.value = 0
+            // 走统一的停止路径：只 cancel 不置标志的话，
+            // 已经卡在 delay 里的循环醒来还会再拍一张
+            stopInterval(showToast = false)
             retireEngine(engine)
             engine?.stop()
             engine = null
@@ -1334,6 +1382,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         evJob?.cancel()
         watchdogJob?.cancel()
         intervalJob?.cancel()
+        intervalGen++
         engine?.stop()
         // ViewModel 被回收说明界面已经彻底离开，保活服务没有存在的理由了。
         // 不停的话会留一个前台通知在状态栏，用户会以为是坏事。
@@ -1343,6 +1392,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val TAG = "CameraViewModel"
         private const val KEY_SSID = "ssid"
         private const val KEY_PASS = "pass"
         private const val HOLD_MS = 4000L

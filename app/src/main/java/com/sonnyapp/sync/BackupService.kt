@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +83,13 @@ object BackupService {
     /** 失败到这个次数就暂停自动重试。**不是删除** —— 见 BackupItem 的说明。 */
     const val MAX_TRIES = 5
 
+    /**
+     * 单文件上限。
+     *
+     * 上传本身是流式的（内存恒定 64 KB），这个上限不是为了防 OOM，
+     * 而是防「用户把两小时的视频塞进队列，然后在弱网里卡一整天」。
+     * 超限的不删除，只暂停并写明原因，用户随时能处理。
+     */
     private const val MAX_BYTES = 200L * 1024 * 1024
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -141,12 +148,8 @@ object BackupService {
     /** 用当前配置试连一次，返回 null 表示通。 */
     fun probe(cfg: BackupConfig): String? {
         if (!cfg.ready) return "请先填写服务器地址"
-        return WebDavClient(cfg.url, cfg.user, cfg.pass).probe() ?: run {
-            // PROPFIND 可能被禁用，退一步用 MKCOL 探目录
-            val cl = WebDavClient(cfg.url, cfg.user, cfg.pass)
-            if (cl.ensureDir(cfg.dir.ifBlank { "SonnyLink" })) null
-            else cl.lastError ?: "服务器无响应"
-        }
+        return WebDavClient(cfg.url, cfg.user, cfg.pass)
+            .probe(cfg.dir.ifBlank { "SonnyLink" })
     }
 
     // --------------------------------------------------------------- 入队
@@ -242,51 +245,79 @@ object BackupService {
 
         _running.value = true
         scope.launch {
-            val client = WebDavClient(cfg.url, cfg.user, cfg.pass)
-            val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-            val remoteDir = listOf(cfg.dir.trim('/'), day)
-                .filter { it.isNotEmpty() }
-                .joinToString("/")
+            // 无论中途抛什么异常，_running 都必须复位。
+            // 之前没有 finally：一旦出现未预料的异常（OOM、IllegalState），
+            // _running 永远停在 true，此后所有上传都被 "已在运行" 挡掉，
+            // 表现为「点了上传没反应」，重启 App 才能恢复。
+            try {
+                val client = WebDavClient(cfg.url, cfg.user, cfg.pass)
+                val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                val remoteDir = listOf(cfg.dir.trim('/'), day)
+                    .filter { it.isNotEmpty() }
+                    .joinToString("/")
 
-            if (!client.ensureDir(remoteDir)) {
-                _status.value = client.lastError ?: "无法创建远程目录"
-                _running.value = false
-                return@launch
-            }
-
-            var ok = 0
-            var failed = 0
-            for (item in queue) {
-                _status.value = "上传中 " + item.name
-                val bytes = readBytes(c, item.uri)
-                if (bytes == null) {
-                    // 本地文件没了（用户删了照片 / SAF 授权失效）：从队列移除并说明原因
-                    removeItem(c, item.id)
-                    _status.value = item.name + " 已不在本机，已从队列移除"
-                    continue
+                if (!client.ensureDir(remoteDir)) {
+                    _status.value = client.lastError ?: "无法创建远程目录"
+                    return@launch
                 }
-                val st = client.put(remoteDir + "/" + item.name, bytes, mimeOf(item.name))
-                if (st in 200..299) {
-                    ok++
-                    removeItem(c, item.id)
-                    if (cfg.deleteAfterUpload) deleteLocal(c, item.uri)
-                } else {
-                    failed++
-                    val msg = client.lastError ?: ("HTTP " + st)
-                    val tries = item.tries + 1
-                    // 注意：这里**只更新状态，不删除**
-                    _items.value = _items.value.map {
-                        if (it.id == item.id) it.copy(tries = tries, lastError = msg) else it
+
+                var ok = 0
+                var failed = 0
+                for (item in queue) {
+                    _status.value = "上传中 " + item.name
+                    val size = sizeOf(c, item.uri)
+                    if (size < 0) {
+                        // 本地文件没了（用户删了照片 / SAF 授权失效）：从队列移除并说明原因
+                        removeItem(c, item.id)
+                        _status.value = item.name + " 已不在本机，已从队列移除"
+                        continue
                     }
-                    saveQueue(c, _items.value)
+                    if (size > MAX_BYTES) {
+                        // 单文件超限（比如误塞进来的视频）：明确暂停并说明，不偷偷丢弃
+                        val msg = "文件 " + (size / 1024 / 1024) + " MB 超过单文件上限 " +
+                            (MAX_BYTES / 1024 / 1024) + " MB，已暂停"
+                        _items.value = _items.value.map {
+                            if (it.id == item.id) {
+                                it.copy(tries = MAX_TRIES, lastError = msg)
+                            } else it
+                        }
+                        saveQueue(c, _items.value)
+                        failed++
+                        continue
+                    }
+
+                    val st = client.putStream(
+                        remotePath = remoteDir + "/" + item.name,
+                        length = size,
+                        mime = mimeOf(item.name),
+                    ) { openQuiet(c, item.uri) }
+
+                    if (st in 200..299) {
+                        ok++
+                        removeItem(c, item.id)
+                        if (cfg.deleteAfterUpload) deleteLocal(c, item.uri)
+                    } else {
+                        failed++
+                        val msg = client.lastError ?: ("HTTP " + st)
+                        val tries = item.tries + 1
+                        // 注意：这里**只更新状态，不删除**
+                        _items.value = _items.value.map {
+                            if (it.id == item.id) it.copy(tries = tries, lastError = msg) else it
+                        }
+                        saveQueue(c, _items.value)
+                    }
                 }
+                _status.value = if (failed == 0) {
+                    "归档完成：成功 " + ok + " 张"
+                } else {
+                    "归档完成：成功 " + ok + "，失败 " + failed + "（失败的仍在队列里）"
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "上传流程异常: " + e.message)
+                _status.value = "上传中断：" + (e.message ?: e.javaClass.simpleName)
+            } finally {
+                _running.value = false
             }
-            _status.value = if (failed == 0) {
-                "归档完成：成功 " + ok + " 张"
-            } else {
-                "归档完成：成功 " + ok + "，失败 " + failed + "（失败的仍在队列里）"
-            }
-            _running.value = false
         }
     }
 
@@ -318,22 +349,47 @@ object BackupService {
         _status.value = "队列已清空"
     }
 
-    private fun readBytes(c: Context, uri: String): ByteArray? = try {
-        c.contentResolver.openInputStream(Uri.parse(uri))?.use { input ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(64 * 1024)
-            var total = 0L
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                total += n
-                if (total > MAX_BYTES) return null
-                out.write(buf, 0, n)
-            }
-            out.toByteArray()
+    /**
+     * 查本地文件的字节数。
+     *
+     * 返回 -1 表示**文件已经不在本机**（用户删了 / SAF 授权失效），
+     * 调用方据此把它从队列摘掉。返回 0 表示查不到但流打得开 ——
+     * 那就用 chunked 上传，照样能传上去。
+     *
+     * 为什么不读一遍算长度：那等于把文件整个读进内存（最多 200 MB），
+     * 正是这次要避免的事。
+     */
+    private fun sizeOf(c: Context, uri: String): Long {
+        val u = Uri.parse(uri)
+        try {
+            c.contentResolver.query(u, arrayOf(OpenableColumns.SIZE), null, null, null)
+                ?.use { cur ->
+                    if (cur.moveToFirst()) {
+                        val idx = cur.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && !cur.isNull(idx)) {
+                            val v = cur.getLong(idx)
+                            if (v > 0) return v
+                        }
+                    }
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "查询文件大小失败: " + e.message)
         }
+        // SIZE 拿不到（有些 SAF provider 不给）：开一次流确认还在，长度交给 chunked
+        val probe = openQuiet(c, uri) ?: return -1L
+        try {
+            probe.close()
+        } catch (e: Exception) {
+            // 关不掉不影响结论
+        }
+        return 0L
+    }
+
+    /** 打开本地文件流；打不开返回 null（不抛异常）。 */
+    private fun openQuiet(c: Context, uri: String): InputStream? = try {
+        c.contentResolver.openInputStream(Uri.parse(uri))
     } catch (e: Exception) {
-        Log.w(TAG, "读取本地文件失败: " + e.message)
+        Log.w(TAG, "打开本地文件失败: " + e.message)
         null
     }
 
@@ -384,19 +440,48 @@ object BackupService {
 
     private fun queueFile(c: Context) = File(c.filesDir, QUEUE_FILE)
 
+    private fun queueBak(c: Context) = File(c.filesDir, QUEUE_FILE + ".bak")
+
+    /**
+     * 读队列。
+     *
+     * 优先读主文件，坏了解析不出来再退回 `.bak`。
+     * 早期版本直接 `readText()` 主文件，主文件被写坏（进程在写一半被杀）时
+     * 整条队列就静默消失了 —— 用户的照片还在本机，但再也不会被补传。
+     * 队列是**唯一的待办凭据**，丢了就等于丢数据，所以必须能自愈。
+     */
     private fun loadQueue(c: Context): List<BackupItem> {
-        val f = queueFile(c)
-        if (!f.exists()) return emptyList()
+        val main = parseQueue(queueFile(c))
+        if (main != null) return main
+        val bak = parseQueue(queueBak(c))
+        if (bak != null) {
+            Log.w(TAG, "主队列不可用，已从备份恢复 " + bak.size + " 条")
+            return bak
+        }
+        if (queueFile(c).exists()) {
+            Log.w(TAG, "队列主文件与备份都不可解析，保留原文件不覆盖")
+        }
+        return emptyList()
+    }
+
+    /** 解析一个队列文件；不存在或解析失败返回 null（区别于「解析成功但为空」）。 */
+    private fun parseQueue(f: File): List<BackupItem>? {
+        if (!f.exists() || f.length() == 0L) return null
         return try {
-            val arr = JSONArray(f.readText())
+            val text = f.readText()
+            if (text.isBlank()) return null
+            val arr = JSONArray(text)
             val out = ArrayList<BackupItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val uri = o.optString("uri")
+                // 没有 uri 的记录是废记录，留着只会让 UI 一直显示一个传不动的条目
+                if (uri.isBlank()) continue
                 out.add(
                     BackupItem(
                         id = o.optString("id"),
                         name = o.optString("name"),
-                        uri = o.optString("uri"),
+                        uri = uri,
                         addedAt = o.optLong("addedAt"),
                         tries = o.optInt("tries"),
                         lastError = o.optString("lastError"),
@@ -405,12 +490,23 @@ object BackupService {
             }
             out
         } catch (e: Exception) {
-            Log.w(TAG, "队列文件损坏，已忽略: " + e.message)
-            emptyList()
+            Log.w(TAG, "队列文件解析失败(" + f.name + "): " + e.message)
+            null
         }
     }
 
+    /**
+     * 写队列：先写临时文件，落盘后再原子改名。
+     *
+     * `writeText` 是「截断后写」，进程在中间被杀就只剩半个 JSON，
+     * 下次启动全部解析失败 —— 队列从此作废。改成 tmp + rename 之后，
+     * 任何时刻被中断，主文件要么是旧的完整内容，要么是新的完整内容。
+     *
+     * 另外把上一版留成 `.bak`，给解析失败留一条退路。
+     */
     private fun saveQueue(c: Context, list: List<BackupItem>) {
+        val target = queueFile(c)
+        val tmp = File(c.filesDir, QUEUE_FILE + ".tmp")
         try {
             val arr = JSONArray()
             for (it in list) {
@@ -425,9 +521,27 @@ object BackupService {
                     }
                 )
             }
-            queueFile(c).writeText(arr.toString())
+            val text = arr.toString()
+
+            // 上一版留档。copyTo 失败不影响主流程。
+            if (target.exists() && target.length() > 0) {
+                try {
+                    target.copyTo(queueBak(c), overwrite = true)
+                } catch (e: Exception) {
+                    Log.w(TAG, "队列备份失败: " + e.message)
+                }
+            }
+
+            tmp.writeText(text)
+            if (!tmp.renameTo(target)) {
+                // rename 失败（极少数文件系统）时退回直接写，至少别丢数据
+                Log.w(TAG, "队列 rename 失败，退回直接写入")
+                target.writeText(text)
+                tmp.delete()
+            }
         } catch (e: Exception) {
             Log.w(TAG, "写队列失败: " + e.message)
+            tmp.delete()
         }
     }
 

@@ -106,7 +106,12 @@ object NetHttp {
         var last4 = 0
         while (true) {
             val b = input.read()
-            if (b < 0) return null
+            if (b < 0) {
+                // 连响应头都没读完就 EOF：这是「连上了但对方不说话」，必须和
+                // 「连不上」区分开，否则用户只会看到一句含糊的「无法打开取景流」
+                lastError = "连接已建立但未收到响应头（对方提前关闭）"
+                return null
+            }
             sb.append(b.toChar())
             last4 = ((last4 shl 8) or b) and 0xFFFFFFFF.toInt()
             if (last4 == 0x0D0A0D0A) break

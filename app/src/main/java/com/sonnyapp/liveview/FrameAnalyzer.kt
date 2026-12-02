@@ -11,18 +11,19 @@ import android.graphics.Bitmap
  * UI 线程拿到的引用随时可能被下一帧改写。要么每帧复制一份（17fps × 1MB = 每秒 17MB 垃圾），
  * 要么就在持有它的线程上算完再发结果。这里选后者。
  *
- * ## 降采样
+ * ## 为什么只有一个 analyze 入口
  *
- * 640x424 = 27 万像素，全量统计每帧约 3~5 ms，会直接吃掉取景线程的空闲。
- * 隔点采样（每 2 像素取 1）后样本约 6.8 万，统计耗时降到 1 ms 以内，
- * 而直方图/波形图的**形态**完全不受影响 —— 它们只看分布，不看总像素数。
+ * 1.2.0 里直方图和波形是各自独立的方法，每个都自己 getPixels() 一遍。
+ * 同时打开亮度直方图 + RGB 直方图 + RGB Parade 时，一次刷新要
+ * **5 次全图拷贝 + 5 遍遍历**（640×424 每遍约 1MB）。现在合并成一趟：
+ * 一次 getPixels、一次像素循环，全部指标顺手算完。
  *
  * ## 波形图的坐标约定
  *
- * 数组下标 = level * [WAVE_COLS] + col：
+ * 数组下标 = 通道段偏移 + level * [WAVE_COLS] + col：
  *   - level 0..255 是亮度/通道电平，作图时**0 在底部**
  *   - col 0..(WAVE_COLS-1) 是画面从左到右的列
- * 这样一维数组能直接按行连续写入，缓存友好。
+ *   - 通道段：0 = 亮度（WAVEFORM）或 R（PARADE），1 = G，2 = B
  */
 object FrameAnalyzer {
 
@@ -32,45 +33,58 @@ object FrameAnalyzer {
     /** 波形图的电平分辨率 */
     const val WAVE_ROWS = 256
 
+    /** 波形数据的总长度（3 个通道连续存放） */
+    const val WAVE_CHANNELS = 3
+
+    /** 单段波形的 int 数量 */
+    const val WAVE_SEG = WAVE_COLS * WAVE_ROWS
+
+    /** 一份完整的波形容器长度 */
+    const val WAVE_TOTAL = WAVE_SEG * WAVE_CHANNELS
+
     /** 复用采样缓冲，避免每次分配。只在取景线程访问。 */
     private var pixels = IntArray(0)
 
     /**
-     * 统计亮度直方图，写进 [out]（长度必须为 256，会被先清零）。
+     * 一次取像素，算出被请求的全部指标。
      *
-     * 亮度用 BT.601 系数：人眼对绿最敏感，这与相机测光的口径一致。
+     * @param lumaOut  长度 256；传 null 表示不算亮度直方图
+     * @param rgbOut   长度 768（R/G/B 各 256）；传 null 表示不算
+     * @param waveOut  长度 [WAVE_TOTAL]；传 null 表示不算波形
+     * @param meter    [MeterMode.WAVEFORM] 只填通道 0（亮度）；
+     *                 [MeterMode.PARADE] 填通道 0/1/2（R/G/B）
+     * @param peaksOut 长度 3；写入各通道峰值
+     *
+     * 三项全 null 时直接返回，不碰像素 —— 用户没开辅助就不该有开销。
      */
-    fun lumaHistogram(bmp: Bitmap, out: IntArray) {
-        if (out.size != 256 || bmp.isRecycled) return
-        java.util.Arrays.fill(out, 0)
-        val px = loadPixels(bmp) ?: return
-        val w = bmp.width
-        val h = bmp.height
-        val step = stepFor(w * h)
+    fun analyze(
+        bmp: Bitmap,
+        lumaOut: IntArray?,
+        rgbOut: IntArray?,
+        waveOut: IntArray?,
+        meter: MeterMode,
+        peaksOut: IntArray?,
+    ) {
+        if (bmp.isRecycled) return
+        val wantWave = waveOut != null && meter != MeterMode.OFF
+        if (lumaOut == null && rgbOut == null && !wantWave) return
 
-        var y = 0
-        while (y < h) {
-            val row = y * w
-            var x = 0
-            while (x < w) {
-                out[lumaOf(px[row + x])]++
-                x += step
-            }
-            y += step
+        if (lumaOut != null && lumaOut.size >= 256) java.util.Arrays.fill(lumaOut, 0, 256, 0)
+        if (rgbOut != null && rgbOut.size >= 768) java.util.Arrays.fill(rgbOut, 0, 768, 0)
+
+        val parade = wantWave && meter == MeterMode.PARADE
+        val waveLen = if (parade) WAVE_TOTAL else WAVE_SEG
+        // 波形缓冲由调用方提供且必须是复用的（双缓冲），这里只负责清零后填充。
+        // 尺寸不对说明调用方传错了数组 —— 直接放弃，不要越界写。
+        val wave: IntArray? = if (wantWave) {
+            val w: IntArray = waveOut
+            if (w.size < waveLen) return
+            java.util.Arrays.fill(w, 0, waveLen, 0)
+            w
+        } else {
+            null
         }
-    }
 
-    /**
-     * RGB 三通道直方图。
-     *
-     * 与亮度直方图分开统计而不是一次算完：两者很少同时开着，
-     * 合在一起会让"只开亮度"也付出三倍代价。
-     */
-    fun rgbHistogram(bmp: Bitmap, r: IntArray, g: IntArray, b: IntArray) {
-        if (r.size != 256 || g.size != 256 || b.size != 256 || bmp.isRecycled) return
-        java.util.Arrays.fill(r, 0)
-        java.util.Arrays.fill(g, 0)
-        java.util.Arrays.fill(b, 0)
         val px = loadPixels(bmp) ?: return
         val w = bmp.width
         val h = bmp.height
@@ -82,51 +96,42 @@ object FrameAnalyzer {
             var x = 0
             while (x < w) {
                 val c = px[row + x]
-                r[(c shr 16) and 0xFF]++
-                g[(c shr 8) and 0xFF]++
-                b[c and 0xFF]++
-                x += step
-            }
-            y += step
-        }
-    }
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                // (0.299R + 0.587G + 0.114B)，定点运算后落在 0..255
+                val luma = (r * 77 + g * 150 + b * 29) shr 8
 
-    /**
-     * 波形图。`channel` 为 -1 表示亮度，0/1/2 表示 R/G/B。
-     *
-     * [out] 从 [offset] 开始的一段必须能放下 [WAVE_COLS] * [WAVE_ROWS] 个 int，
-     * 这段会被先清零（只清这一段）。
-     *
-     * 为什么要 offset 而不是给每个通道一个数组：RGB Parade 要三份波形，
-     * 分成三个数组意味着三倍的对象开销和三倍的引用切换；
-     * 放进一个连续数组里，切帧时只需交换**一个**引用，天然三通道同步。
-     */
-    fun waveform(bmp: Bitmap, out: IntArray, offset: Int = 0, channel: Int = -1) {
-        val need = WAVE_COLS * WAVE_ROWS
-        if (out.size < offset + need || bmp.isRecycled) return
-        java.util.Arrays.fill(out, offset, offset + need, 0)
-        val px = loadPixels(bmp) ?: return
-        val w = bmp.width
-        val h = bmp.height
-        val step = stepFor(w * h)
-
-        var y = 0
-        while (y < h) {
-            val row = y * w
-            var x = 0
-            while (x < w) {
-                val c = px[row + x]
-                val level = when (channel) {
-                    -1 -> lumaOf(c)
-                    0 -> (c shr 16) and 0xFF
-                    1 -> (c shr 8) and 0xFF
-                    else -> c and 0xFF
+                if (lumaOut != null) lumaOut[luma]++
+                if (rgbOut != null) {
+                    rgbOut[r]++
+                    rgbOut[256 + g]++
+                    rgbOut[512 + b]++
                 }
-                val col = (x * WAVE_COLS) / w
-                out[offset + level * WAVE_COLS + col]++
+                if (wave != null) {
+                    val col = (x * WAVE_COLS) / w
+                    if (parade) {
+                        // Parade 三段就是 R / G / B，按电平落行
+                        wave[r * WAVE_COLS + col]++
+                        wave[WAVE_SEG + g * WAVE_COLS + col]++
+                        wave[WAVE_SEG * 2 + b * WAVE_COLS + col]++
+                    } else {
+                        wave[luma * WAVE_COLS + col]++
+                    }
+                }
                 x += step
             }
             y += step
+        }
+
+        if (wantWave && peaksOut != null && wave != null) {
+            if (parade) {
+                for (ch in 0 until WAVE_CHANNELS) {
+                    peaksOut[ch] = peak(wave, ch * WAVE_SEG, WAVE_SEG)
+                }
+            } else {
+                peaksOut[0] = peak(wave, 0, WAVE_SEG)
+            }
         }
     }
 
@@ -137,8 +142,17 @@ object FrameAnalyzer {
         return m
     }
 
-    /** 波形图的峰值（用于亮度归一化）。 */
-    fun wavePeak(density: IntArray): Int = peak(density)
+    /** 指定区间内的峰值。 */
+    fun peak(arr: IntArray, offset: Int, length: Int): Int {
+        var m = 0
+        val end = minOf(offset + length, arr.size)
+        var i = offset
+        while (i < end) {
+            if (arr[i] > m) m = arr[i]
+            i++
+        }
+        return m
+    }
 
     // ---------------------------------------------------------------- 内部
 
@@ -157,12 +171,4 @@ object FrameAnalyzer {
     }
 
     private fun stepFor(pixelCount: Int): Int = if (pixelCount > 120_000) 2 else 1
-
-    /** (0.299R + 0.587G + 0.114B)，定点运算后落在 0..255。 */
-    private fun lumaOf(c: Int): Int {
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        return (r * 77 + g * 150 + b * 29) shr 8
-    }
 }
